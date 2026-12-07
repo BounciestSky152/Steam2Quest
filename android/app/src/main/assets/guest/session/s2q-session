@@ -268,6 +268,15 @@ else
 fi
 
 # ------------------------------------------------------------------- session
+# Whether a process with this name runs (PRoot's loader sets the real names).
+running() {
+    local f
+    for f in /proc/[0-9]*/comm; do
+        [ "$(cat "$f" 2>/dev/null)" = "$1" ] && return 0
+    done
+    return 1
+}
+
 # Waits for vrserver while the launcher with pid $1 runs, up to $2 seconds.
 # 0: vrserver runs; 1: the launcher ended without it; 2: timed out.
 wait_for_vrserver() {
