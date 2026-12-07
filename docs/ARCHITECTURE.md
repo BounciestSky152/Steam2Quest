@@ -137,13 +137,18 @@ work. Turnip, Mesa's Vulkan driver for Adreno, supports KGSL as a build-time
 backend (`-Dfreedreno-kmds=kgsl`). Projects that run desktop Linux on Android
 phones use the same approach.
 
-The plan:
+How it's done:
 
-- Build Mesa for the guest's glibc and LLVM (in a SteamOS/Arch aarch64
-  container), with Turnip on KGSL plus Zink, so OpenGL is layered on Vulkan
-  the way the Frame already does it.
-- Drop it into `overlay/mesa`. `s2q-session` points `VK_ICD_FILENAMES` and
-  `LIBGL_DRIVERS_PATH` at it and sets `MESA_LOADER_DRIVER_OVERRIDE=zink`.
+- `gpu/build-turnip.sh` builds Turnip from a pinned Mesa release with both
+  backends (`-Dfreedreno-kmds=msm,kgsl`) and the X11 and Wayland WSI. CI
+  builds it natively on an aarch64 runner with glibc 2.39, the same as the
+  Frame's, and the APK carries it in `overlay/mesa`. It hasn't run on an
+  Adreno GPU yet.
+- When `/dev/kgsl-3d0` exists, `s2q-session` points `VK_ICD_FILENAMES` at it
+  and sets `MESA_LOADER_DRIVER_OVERRIDE=zink`. The Frame's own Mesa then runs
+  OpenGL through Zink on top of this Turnip, so no OpenGL driver is shipped.
+- `s2q-image` reports whether the image's own Turnip was built with KGSL and
+  whether its Mesa has Zink (`gpu` in the bundle manifest).
 - Adreno 740 (Quest 3) vs 750 (Frame): Turnip supports both. Pipeline caches
   from the Frame won't be reused, which is expected.
 

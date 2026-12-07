@@ -49,21 +49,22 @@ fi
 
 # ----------------------------------------------------------------------- GPU
 # Horizon OS exposes the Adreno GPU through KGSL, not the msm DRM driver the
-# Frame's own Mesa expects. A Turnip build with KGSL support can be dropped in
-# at $S2Q/mesa (or ~/.local/share/steam2quest/mesa); see docs/ARCHITECTURE.md.
+# Frame's own Mesa expects. The app ships a Turnip that speaks KGSL ($S2Q/mesa,
+# built by gpu/build-turnip.sh); S2Q_MESA or ~/.local/share/steam2quest/mesa
+# override it. OpenGL runs on it through the Frame's own Zink.
 if [ -e /dev/kgsl-3d0 ]; then
     log "GPU: /dev/kgsl-3d0 present"
 else
-    log "GPU: no /dev/kgsl-3d0; Vulkan will not work"
+    log "GPU: no /dev/kgsl-3d0; leaving the guest's own GPU drivers alone"
 fi
 for mesa in "${S2Q_MESA:-}" "$HOME/.local/share/steam2quest/mesa" "$S2Q/mesa"; do
     [ -n "$mesa" ] && [ -d "$mesa" ] || continue
+    [ -e /dev/kgsl-3d0 ] || [ "$mesa" = "${S2Q_MESA:-}" ] || continue
     icd=$(ls "$mesa"/share/vulkan/icd.d/freedreno_icd*.json 2>/dev/null | head -n1)
     if [ -n "$icd" ]; then
-        log "GPU: using Turnip from $mesa"
+        log "GPU: using Turnip from $mesa ($(cat "$mesa/VERSION" 2>/dev/null || echo unknown version))"
         export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd"
-        export LD_LIBRARY_PATH="$mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        export LIBGL_DRIVERS_PATH="$mesa/lib/dri" MESA_LOADER_DRIVER_OVERRIDE=zink
+        export MESA_LOADER_DRIVER_OVERRIDE=zink
         export TU_DEBUG="${TU_DEBUG:-noconform}"
         break
     fi

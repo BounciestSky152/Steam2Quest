@@ -251,6 +251,7 @@ struct DeviceData {
     DECL(AcquireNextImage2KHR);
     DECL(QueuePresentKHR);
     DECL(GetSwapchainStatusKHR);
+    DECL(GetDeviceGroupSurfacePresentModesKHR);
 
     // The queue's family and lock, for queues we've seen.
     QueueInfo *Queue(VkQueue q) {
@@ -496,6 +497,15 @@ bool PrepareCapture(Swapchain *sc, uint32_t family, uint32_t w, uint32_t h, uint
         sc->pool_family = family;
     }
     if (sc->cap_w == w && sc->cap_h == h && sc->cap_stride == stride && sc->readback) return true;
+
+    // The copy is a blit, so the swapchain's format has to allow one.
+    VkFormatProperties fp{};
+    d->inst->GetPhysicalDeviceFormatProperties(d->phys, sc->format, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+        if (!sc->warned_blit) Log("capture: format %d can't be blitted; frames are not sent", sc->format);
+        sc->warned_blit = true;
+        return false;
+    }
 
     sc->FreeCapture();
     sc->staging_format = IsSrgb(sc->format) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -1296,6 +1306,15 @@ VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainStatusKHR(VkDevice device, VkSwapchai
     return Dev(Key(device))->GetSwapchainStatusKHR(device, swapchain);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL GetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfaceKHR surface,
+                                                                   VkDeviceGroupPresentModeFlagsKHR *modes) {
+    if (IsFake(surface)) {
+        *modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+        return VK_SUCCESS;
+    }
+    return Dev(Key(device))->GetDeviceGroupSurfacePresentModesKHR(device, surface, modes);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
     DeviceData *d = Dev(Key(queue));
     QueueInfo *q = d->Queue(queue);
@@ -1580,6 +1599,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
     LOAD_D(AcquireNextImage2KHR);
     LOAD_D(QueuePresentKHR);
     LOAD_D(GetSwapchainStatusKHR);
+    LOAD_D(GetDeviceGroupSurfacePresentModesKHR);
 #undef LOAD_D
 
     // The queue the layer uses to signal acquires on the headset swapchain.
@@ -1670,6 +1690,7 @@ PFN_vkVoidFunction DeviceHook(const char *name_) {
     HOOK(AcquireNextImage2KHR);
     HOOK(QueuePresentKHR);
     HOOK(GetSwapchainStatusKHR);
+    HOOK(GetDeviceGroupSurfacePresentModesKHR);
     HOOK(RegisterDisplayEventEXT);
     HOOK(RegisterDeviceEventEXT);
     HOOK(DisplayPowerControlEXT);
@@ -1694,6 +1715,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
             if (!strcmp(name_, "vkAcquireNextImage2KHR") && !d->AcquireNextImage2KHR) return nullptr;
             if (!strcmp(name_, "vkGetSwapchainStatusKHR") && !d->GetSwapchainStatusKHR) return nullptr;
             if (!strcmp(name_, "vkGetDeviceQueue2") && !d->GetDeviceQueue2) return nullptr;
+            if (!strcmp(name_, "vkGetDeviceGroupSurfacePresentModesKHR") && !d->GetDeviceGroupSurfacePresentModesKHR)
+                return nullptr;
             return f;
         }
     }
@@ -1723,7 +1746,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
         // Device functions whose driver entry point may be missing are only
         // hooked through vkGetDeviceProcAddr, which checks.
         static const char *const kOptional[] = {"vkQueueSubmit2", "vkQueueSubmit2KHR", "vkAcquireNextImage2KHR",
-                                                "vkGetSwapchainStatusKHR", "vkGetDeviceQueue2"};
+                                                "vkGetSwapchainStatusKHR", "vkGetDeviceQueue2",
+                                                "vkGetDeviceGroupSurfacePresentModesKHR"};
         bool optional = false;
         for (const char *o : kOptional) optional |= !strcmp(name_, o);
         if (!optional)

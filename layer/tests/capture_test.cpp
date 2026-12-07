@@ -436,6 +436,11 @@ void TestDirectMode() {
 
     Gpu gpu;
     gpu.Init(pd, {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME});
+    // A core 1.1 query that takes the surface: answered by the layer, never
+    // passed to the driver with a handle it doesn't know.
+    VkDeviceGroupPresentModeFlagsKHR group_modes = 0;
+    VK(vkGetDeviceGroupSurfacePresentModesKHR(gpu.device, surface, &group_modes));
+    CHECK(group_modes & VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR);
     std::vector<VkImage> images;
     VkSwapchainKHR swapchain = MakeSwapchain(gpu.device, surface, VK_FORMAT_B8G8R8A8_UNORM, kW, kH, &images);
     CHECK(images.size() >= 2);

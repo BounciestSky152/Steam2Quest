@@ -26,7 +26,7 @@ from typing import Dict, List, Optional
 from . import __version__
 from . import btrfs
 from .gpt import Partition, PartitionTable, read_partition_table
-from .rootfs import describe, detect_arch, read_os_release
+from .rootfs import describe, detect_arch, inspect_gpu, read_os_release
 from .source import ImageError, ImageSource, Progress, detect_compression
 
 BUNDLE_FORMAT = "steam2quest-runtime"
@@ -204,6 +204,7 @@ class BundleManifest:
     trimmed: List[str] = field(default_factory=list)
     rootfs_bytes: int = 0
     rootfs_entries: int = 0
+    gpu: Dict[str, object] = field(default_factory=dict)
 
 
 def _tree_stats(root: str, trim: List[str]):
@@ -343,6 +344,15 @@ def build_bundle(input_path: str, out_path: str, partition: str = "rootfs-A",
             if manifest.os_release.get("VARIANT_ID") not in (None, "vr"):
                 log(f"note: VARIANT_ID is {manifest.os_release.get('VARIANT_ID')!r}; "
                     "Steam Frame images report 'vr'")
+            manifest.gpu = inspect_gpu(tree.root)
+            if not manifest.gpu["turnip"]:
+                log("GPU: no Turnip Vulkan driver in the image; the app's own build will be used")
+            elif manifest.gpu["turnip_kgsl"]:
+                log("GPU: the image's Turnip supports KGSL, so it can drive the Quest's GPU")
+            else:
+                log("GPU: the image's Turnip is built for msm only (no KGSL); "
+                    "the app's own Turnip build will be used on the Quest")
+            log(f"GPU: OpenGL through Zink {'available' if manifest.gpu['zink'] else 'not found'}")
 
             normalize = tree.method == "restore" and os.geteuid() != 0
             write_bundle(tree.root, out_path, manifest, trim, normalize, compress)

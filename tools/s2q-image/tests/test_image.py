@@ -21,7 +21,7 @@ from s2q_image import btrfs, cli  # noqa: E402
 from s2q_image.bundle import (build_bundle, extract_partition, probe_image,  # noqa: E402
                               read_bundle_manifest, write_bundle, BundleManifest)
 from s2q_image.gpt import read_partition_table  # noqa: E402
-from s2q_image.rootfs import (detect_arch, parse_os_release, read_os_release,  # noqa: E402
+from s2q_image.rootfs import (detect_arch, inspect_gpu, parse_os_release, read_os_release,  # noqa: E402
                               resolve_in_root)
 from s2q_image.source import ImageError, ImageSource  # noqa: E402
 
@@ -201,6 +201,51 @@ class BtrfsAndRootfsTests(TmpDirCase):
     def test_parse_os_release_quoting(self):
         d = parse_os_release('NAME="Steam OS"\n# c\nX=\'a b\'\nEMPTY=\nBAD\n')
         self.assertEqual(d, {"NAME": "Steam OS", "X": "a b", "EMPTY": ""})
+
+
+class GpuInspectionTests(TmpDirCase):
+    def _write(self, root, rel, data):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+
+    def _icd(self, root, name, lib):
+        self._write(root, f"usr/share/vulkan/icd.d/{name}",
+                    json.dumps({"file_format_version": "1.0.1",
+                                "ICD": {"library_path": lib, "api_version": "1.4.0"}}))
+
+    def test_msm_only_turnip(self):
+        root = os.path.join(self.tmp, "root")
+        helpers.make_fake_rootfs(root)
+        self._icd(root, "freedreno_icd.aarch64.json", "/usr/lib/libvulkan_freedreno.so")
+        self._write(root, "usr/lib/libvulkan_freedreno.so", b"\x7fELF" + b"\0" * 4096 + b"msm_drm")
+        gpu = inspect_gpu(root)
+        self.assertTrue(gpu["turnip"])
+        self.assertFalse(gpu["turnip_kgsl"])
+        self.assertFalse(gpu["zink"])
+
+    def test_kgsl_turnip_and_zink(self):
+        root = os.path.join(self.tmp, "root")
+        helpers.make_fake_rootfs(root)
+        # A relative library name, resolved in the guest's library directories.
+        self._icd(root, "freedreno_icd.aarch64.json", "libvulkan_freedreno.so")
+        # The marker straddles the reader's chunk boundary.
+        self._write(root, "usr/lib/libvulkan_freedreno.so",
+                    b"\0" * ((1 << 20) - 5) + b"/dev/kgsl-3d0" + b"\0" * 16)
+        self._icd(root, "lvp_icd.aarch64.json", "/usr/lib/libvulkan_lvp.so")
+        self._write(root, "usr/lib/libvulkan_lvp.so", b"\x7fELF")
+        self._write(root, "usr/lib/libgallium-25.2.0.so", b"\0zink_create_screen\0")
+        gpu = inspect_gpu(root)
+        self.assertTrue(gpu["turnip_kgsl"])
+        self.assertTrue(gpu["zink"])
+        self.assertEqual(len(gpu["vulkan_icds"]), 2)
+
+    def test_no_vulkan(self):
+        root = os.path.join(self.tmp, "root")
+        helpers.make_fake_rootfs(root)
+        gpu = inspect_gpu(root)
+        self.assertEqual(gpu, {"vulkan_icds": [], "turnip": False, "turnip_kgsl": False, "zink": False})
 
 
 class WriteBundleTests(TmpDirCase):

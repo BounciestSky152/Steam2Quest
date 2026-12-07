@@ -26,9 +26,9 @@ Each milestone ends with something that can be checked on a headset.
 
 ## M2: GPU
 
-- [ ] Mesa Turnip built with `-Dfreedreno-kmds=kgsl` plus Zink, for the
-      guest's glibc. Package it as an optional download or a second bundle,
-      unpacked into `overlay/mesa`.
+- [x] Mesa Turnip built with `-Dfreedreno-kmds=msm,kgsl` for the guest's
+      glibc (`gpu/build-turnip.sh`, CI on an aarch64 runner), shipped in the
+      APK as `overlay/mesa`. OpenGL uses the Frame's own Zink on top.
 - [ ] `vulkaninfo` and `vkcube --wsi headless` work in the guest.
 - [ ] Check that GPU work from the guest and the app's own GLES rendering
       don't starve each other. Use KGSL context priorities if needed.

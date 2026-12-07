@@ -11,10 +11,12 @@ Inside that userland, SteamVR sees the Quest as its headset. A SteamVR driver
 reports the Quest's head tracking, Touch controllers and display, and the
 app's OpenXR view shows what SteamVR renders.
 
-> **Status: early.** The tooling, bridge and SteamVR driver are built and
-> tested on Linux. The Quest app builds in CI. **Nothing has run on a headset
-> yet**, and two required pieces are missing: an Android PRoot build and the
-> compositor capture layer. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: early, untested on a headset.** Every piece now exists and is
+> tested as far as it can be without a Quest: the image tool, bridge, SteamVR
+> driver, PRoot for Android, the compositor capture layer, a KGSL Turnip build
+> and the app itself. **Nothing has run on a headset yet.** What the Frame's
+> SteamVR does under PRoot on Horizon OS is still unknown. See
+> [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Bring your own image
 
@@ -46,10 +48,12 @@ not affiliated with Valve or Meta.
 | [`tools/s2q-image`](tools/s2q-image) | Python tool: Frame recovery image → runtime bundle (no root needed) |
 | [`bridge`](bridge) | Shared-memory protocol between the app and the guest, with a headset simulator |
 | [`driver`](driver) | SteamVR driver (`driver_steam2quest`) that runs inside the guest |
+| [`layer`](layer) | Vulkan layer that carries `vrcompositor`'s output to the app |
+| [`gpu`](gpu) | Build of Mesa's Turnip with KGSL, the Quest's GPU interface |
 | [`android`](android) | The Quest app: installer, PRoot session, OpenXR host |
 | [`docs`](docs) | [Architecture](docs/ARCHITECTURE.md), [building](docs/BUILDING.md), [roadmap](docs/ROADMAP.md) |
 
-## Quick start (once the missing pieces land)
+## Quick start (for testers with a Quest 3 in developer mode)
 
 1. Download the Steam Frame USB recovery image (`steamframe-oobe-repair-*.img.bz2`) from Valve.
 2. Build a bundle on a Linux machine (or WSL2):
@@ -74,7 +78,10 @@ not affiliated with Valve or Meta.
 | Bundle install on Android | The Kotlin extractor unpacks a real `s2q-image` bundle (hard links, PAX names, UTF-8, absolute symlinks) in JVM tests |
 | Bridge | Handshake, tracking seqlock under load, haptics, frame slots and disconnects, also under ASan/UBSan |
 | SteamVR driver | The real `.so` is loaded by a stand-in `vrserver` that checks devices, display setup, poses, input, haptics and reconnects. It cross-builds for `linuxarm64` |
-| Quest app | Compiles in CI. Not yet run on a headset |
+| PRoot | Built with the NDK in CI. On Linux it runs the real session script in a test rootfs as `steamos` (uid 1000), reaches the bridge, and neutralizes the health check |
+| Capture layer | Tested on Mesa's lavapipe against a real bridge: virtual display, frames checked pixel by pixel with their head poses, vblank timing, window capture. Also under ASan/UBSan |
+| Turnip | Built for aarch64 with KGSL in CI. Never run on an Adreno GPU |
+| Quest app | Builds in CI. The emulator test installs a bundle through the app and runs PRoot under SELinux. Not yet run on a headset |
 
 ## License
 

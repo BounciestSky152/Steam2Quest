@@ -4,7 +4,7 @@ CI (`.github/workflows/build.yml`) builds and tests everything on every push,
 including PRoot inside a test rootfs on Linux and the whole app on an Android
 emulator. It uploads the debug APK (`steam2quest-debug-apk`) and the aarch64
 guest pieces (`driver-steam2quest-linuxarm64`, `capture-layer-linuxarm64`,
-`guest-bin-linuxarm64`) as artifacts. To build locally:
+`guest-bin-linuxarm64`, `turnip-linuxarm64`) as artifacts. To build locally:
 
 ## Image tool
 
@@ -64,6 +64,17 @@ cmake -S layer -B build/layer-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LA
 
 The layer and its manifest end up in `build/layer-arm64/layer/`.
 
+## Turnip (GPU driver for the guest)
+
+`gpu/build-turnip.sh` builds Mesa's Vulkan driver for Adreno with KGSL
+support. It has to run on aarch64 Linux whose glibc is no newer than the
+Frame's (2.39), for example Ubuntu 24.04 on an arm64 machine; CI uses GitHub's
+`ubuntu-24.04-arm` runner. The CI job lists the packages it needs.
+
+```bash
+gpu/build-turnip.sh build/turnip
+```
+
 ## Quest app
 
 Needs JDK 17 and the Android SDK, with NDK and CMake 3.22.1 (Android Studio
@@ -77,6 +88,10 @@ mkdir -p android/app/src/main/assets/guest/driver && cp -r build/arm64/steam2que
 
 ```bash
 mkdir -p android/app/src/main/assets/guest/layer && cp build/layer-arm64/layer/* android/app/src/main/assets/guest/layer/
+```
+
+```bash
+mkdir -p android/app/src/main/assets/guest/mesa && cp -r build/turnip/. android/app/src/main/assets/guest/mesa/
 ```
 
 The guest tools need a static build (`-DS2Q_STATIC_TOOLS=ON` on the arm64
