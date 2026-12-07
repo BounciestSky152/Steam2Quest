@@ -42,10 +42,12 @@ root:x:0:
 wheel:x:998:steamos
 steamos:x:1000:
 EOF
+# ID=steamos so the app's installer accepts it (it refuses other systems);
+# VARIANT_ID=test marks it as not a real Frame image.
 cat > "$out/usr/lib-os-release" <<'EOF'
 NAME="Steam2Quest test rootfs"
 PRETTY_NAME="Steam2Quest test rootfs"
-ID=s2q-test
+ID=steamos
 ID_LIKE=arch
 VARIANT_ID=test
 VERSION_ID=0

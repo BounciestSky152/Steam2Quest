@@ -168,7 +168,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ gawk libtalloc-dev busybox-static bash-static file
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ gawk libtalloc-dev busybox-static bash-static file \
+            btrfs-progs
 
       - name: Build PRoot (host) and the static bridge tools
         run: |
@@ -176,6 +177,14 @@ jobs:
           cmake -S bridge -B build/bridge -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_STATIC_TOOLS=ON
           cmake --build build/bridge
           android/proot/make-test-rootfs.sh build/test-rootfs build/bridge/s2q-bridge-probe
+
+      - name: Make a runtime bundle from the test rootfs with s2q-image
+        run: |
+          truncate -s 256M build/test-rootfs.btrfs
+          mkfs.btrfs -q -L rootfs-A --rootdir build/test-rootfs build/test-rootfs.btrfs
+          cd tools/s2q-image
+          python3 -m s2q_image bundle --force ../../build/test-rootfs.btrfs -o ../../build/test-bundle.tar.gz
+          python3 -m s2q_image manifest ../../build/test-bundle.tar.gz
 
       # Maven Central sometimes rate-limits (HTTP 429): fetch dependencies with
       # retries first, so a test step only fails for a real reason.
@@ -188,27 +197,32 @@ jobs:
           done
           exit 1
 
-      - name: Run the app's launch path under PRoot
+      - name: Install the bundle with the app's installer, then run the launch path under PRoot
         working-directory: android
         env:
+          S2Q_TEST_BUNDLE: ${{ github.workspace }}/build/test-bundle.tar.gz
           S2Q_TEST_PROOT: ${{ github.workspace }}/build/proot-host
           S2Q_TEST_ROOTFS: ${{ github.workspace }}/build/test-rootfs
           S2Q_TEST_TOOLS: ${{ github.workspace }}/build/bridge
         run: |
           status=0
-          ./gradlew --no-daemon -Ps2q.coreOnly :core:test --tests 'io.github.steam2quest.core.ProotIntegrationTest' || status=$?
-          xml=core/build/test-results/test/TEST-io.github.steam2quest.core.ProotIntegrationTest.xml
-          [ -f "$xml" ] || { echo "no test report"; exit 1; }
-          sed -n '/<system-out>/,/<\/system-out>/p' "$xml"
-          if grep -q '<skipped' "$xml"; then echo "the integration test was skipped"; exit 1; fi
+          ./gradlew --no-daemon -Ps2q.coreOnly :core:test \
+            --tests 'io.github.steam2quest.core.BundleInstallIntegrationTest' \
+            --tests 'io.github.steam2quest.core.ProotIntegrationTest' || status=$?
+          for t in BundleInstallIntegrationTest ProotIntegrationTest; do
+            xml=core/build/test-results/test/TEST-io.github.steam2quest.core.$t.xml
+            [ -f "$xml" ] || { echo "no test report for $t"; exit 1; }
+            echo "===== $t"
+            sed -n '/<system-out>/,/<\/system-out>/p' "$xml"
+            grep -A5 '<failure' "$xml" || true
+            if grep -q '<skipped' "$xml"; then echo "$t was skipped"; exit 1; fi
+          done
           exit $status
 
-      - name: Package the test rootfs for the emulator test
-        run: tar -C build -cf build/test-rootfs-x86_64.tar test-rootfs
       - uses: actions/upload-artifact@v7
         with:
-          name: test-rootfs-x86_64
-          path: build/test-rootfs-x86_64.tar
+          name: test-bundle-x86_64
+          path: build/test-bundle.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -312,28 +326,16 @@ jobs:
     if: ${{ !cancelled() && needs.android.result == 'success' && needs.proot-linux.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install btrfs-progs
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends btrfs-progs
       - uses: actions/download-artifact@v8
         with:
           name: steam2quest-debug-apk
           path: build/apk
+      # Built by s2q-image in the proot-linux job, which also installs it with
+      # the app's installer on the JVM.
       - uses: actions/download-artifact@v8
         with:
-          name: test-rootfs-x86_64
+          name: test-bundle-x86_64
           path: build
-
-      - name: Make a runtime bundle from the test rootfs with s2q-image
-        run: |
-          tar -C build -xf build/test-rootfs-x86_64.tar
-          truncate -s 256M build/test-rootfs.btrfs
-          mkfs.btrfs -q -L rootfs-A --rootdir build/test-rootfs build/test-rootfs.btrfs
-          cd tools/s2q-image
-          python -m s2q_image bundle --force ../../build/test-rootfs.btrfs -o ../../build/test-bundle.tar.gz
-          python -m s2q_image manifest ../../build/test-bundle.tar.gz
 
       - name: Enable KVM
         run: |
@@ -348,6 +350,7 @@ jobs:
           arch: x86_64
           target: google_apis
           force-avd-creation: false
+          disk-size: 6G   # the installer wants the tree plus 2 GiB free
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           disable-animations: true
           script: bash android/e2e/emulator-e2e.sh build/apk/app-debug.apk build/test-bundle.tar.gz

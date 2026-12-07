@@ -18,11 +18,20 @@ apk=${1:?usage: emulator-e2e.sh APK BUNDLE}
 bundle=${2:?usage: emulator-e2e.sh APK BUNDLE}
 pkg=io.github.bounciestsky152.steam2quest
 activity=$pkg/io.github.steam2quest.MainActivity   # the code's namespace differs from the app id
-fail() { echo "E2E FAILED: $*" >&2; dump; exit 1; }
+exec 3>&1 4>&2   # fail() also reports from inside wait_until, whose output is discarded
+fail() { { echo "E2E FAILED: $*" >&2; dump; } >&3 2>&4; exit 1; }
 as_app() { adb shell run-as "$pkg" "$@"; }
 dump() {
     echo "----- session.log -----"; as_app cat files/logs/session.log 2>/dev/null || true
-    echo "----- logcat -----"; adb logcat -d -s Steam2Quest:V AndroidRuntime:E ActivityManager:W 2>/dev/null | tail -n 80 || true
+    echo "----- app log -----"; adb logcat -d -s Steam2Quest:V AndroidRuntime:E 2>/dev/null | tail -n 150 || true
+    echo "----- storage -----"; adb shell df -h /data 2>/dev/null || true
+}
+# Fails straight away if the app logged an install error.
+install_done() {
+    if adb logcat -d -s Steam2Quest:E 2>/dev/null | grep -q 'install failed'; then
+        fail "the app's install failed"
+    fi
+    as_app test -f files/runtime/manifest.json
 }
 start() {  # am start ignores errors in its exit status
     local out
@@ -67,7 +76,7 @@ put "$bundle" files/test-bundle.tar.gz
 
 echo "== install it through the app"
 start --es s2q.install test-bundle.tar.gz
-wait_until 180 "the runtime install" as_app test -f files/runtime/manifest.json
+wait_until 180 "the runtime install" install_done
 as_app ls files/runtime/rootfs/bin/bash >/dev/null || fail "rootfs not unpacked"
 echo "installed: $(as_app cat files/runtime/manifest.json | tr -d '\r' | grep -o '"description": *"[^"]*"')"
 
