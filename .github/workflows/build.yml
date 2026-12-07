@@ -322,6 +322,9 @@ jobs:
                    ${{ needs.turnip.result == 'success' && 'assets/guest/mesa/lib/libvulkan_freedreno.so' || '' }}; do
             unzip -l "$apk" | grep -q " $f\$" || { echo "missing from the APK: $f"; exit 1; }
           done
+          # Signed with the repository's debug key, so it updates an earlier install.
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
+          "$apksigner" verify --print-certs "$apk" | tee /dev/stderr | grep -q 'CN=Steam2Quest Debug'
 
       - uses: actions/upload-artifact@v7
         with:

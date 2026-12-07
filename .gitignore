@@ -20,6 +20,8 @@ android/app/.cxx/
 *.aab
 *.keystore
 *.jks
+# ...except the public debug key, so every debug APK installs over the last
+!android/app/debug.keystore
 
 # Valve images and bundles are never committed
 *.img
