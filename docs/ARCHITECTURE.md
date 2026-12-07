@@ -44,10 +44,19 @@ app process (uid u0_aXX)
     └─ libproot.so            (from nativeLibraryDir)
         └─ /usr/bin/env -i … /bin/bash /opt/steam2quest/session/s2q-session
             ├─ dbus-daemon --session
-            ├─ /opt/steamvr/bin/vrstartup.sh → vrserver (loads driver_steam2quest)
-            │                                  vrcompositor (loads capture layer)
-            └─ gamescope --backend openvr -- steam -gamepadui …
+            ├─ select_steamvr.sh bin/linuxarm64/vrstartup → vrserver (loads driver_steam2quest)
+            │                                               vrcompositor (loads capture layer)
+            ├─ select_steamvr.sh bin/linuxarm64/vrcmd --background --waitforquit
+            └─ gamescope --allow-deferred-backend --backend openvr -- select_steam.sh RUNSTEAM.sh
 ```
+
+SteamVR starts as the Frame's `steamvr.service` starts it. `vrstartup` starts
+vrserver. Then `vrcmd --background --waitforquit` attaches to it and stays
+until SteamVR quits. A background client such as `vrcmd` or gamescope never
+starts vrserver itself; it fails with error 121 instead. So the session
+counts SteamVR as up only once `vrcmd` stays attached. If the Frame's
+`select_steamvr.sh` fails, the session runs the tools directly from
+`/opt/steamvr`.
 
 Android 10 and newer won't `exec()` files in app storage for apps targeting
 API 29+. So PRoot ships as `lib/arm64-v8a/libproot.so` and

@@ -57,21 +57,34 @@ mkdir -p "$out/usr/lib"
 mv "$out/usr/lib-os-release" "$out/usr/lib/os-release"
 ln -s ../usr/lib/os-release "$out/etc/os-release"
 
-# A stand-in SteamVR, laid out like the Frame's: the session starts
-# bin/linuxarm64/vrcmd --background --waitforquit and waits for a process
-# named vrserver.
+# A stand-in SteamVR, laid out like the Frame's. The session runs
+# bin/linuxarm64/vrstartup, which starts vrserver in the background and exits,
+# then bin/linuxarm64/vrcmd --background --waitforquit, which, as the real one
+# does, fails unless a vrserver runs, and otherwise stays until SteamVR quits.
 vr="$out/opt/steamvr/bin/linuxarm64"
 mkdir -p "$vr"
-cat > "$vr/vrcmd" <<'EOF'
+cat > "$vr/vrstartup" <<'EOF'
 #!/bin/sh
-echo "stand-in vrcmd $*"
-"$(dirname "$0")/vrserver" &
-wait
+echo "stand-in vrstartup"
+cd "$(dirname "$0")" && ./vrserver </dev/null >/dev/null 2>&1 &
 EOF
 cat > "$vr/vrserver" <<'EOF'
 #!/bin/sh
 while :; do sleep 1; done
 EOF
-chmod 755 "$vr/vrcmd" "$vr/vrserver"
+cat > "$vr/vrcmd" <<'EOF'
+#!/bin/sh
+for d in /proc/[0-9]*; do
+    [ "$(cat "$d/comm" 2>/dev/null)" = vrserver ] || continue
+    s=$(cat "$d/stat" 2>/dev/null)
+    s=${s##*) }
+    [ "${s%% *}" = Z ] && continue
+    echo "stand-in vrcmd $*: attached"
+    while :; do sleep 1; done
+done
+echo "stand-in vrcmd: no vrserver, and a background app does not start one"
+exit 255
+EOF
+chmod 755 "$vr/vrstartup" "$vr/vrserver" "$vr/vrcmd"
 
 echo "test rootfs in $out ($(du -sh "$out" | cut -f1))"

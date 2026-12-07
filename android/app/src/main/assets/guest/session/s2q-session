@@ -163,6 +163,18 @@ find_steamvr() {
     return 1
 }
 
+# steamvr.service's other ExecStartPre lines, before it picks a SteamVR
+# (failures ignored, as there): clear SteamVR's cache, apply a pending SteamVR
+# path change, merge down SteamVR's update overlays.
+if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ]; then
+    rm -rf "$HOME/.cache/SteamVR"
+    if command -v steamvr >/dev/null; then
+        for sub in apply-setpath merge-down-overlays; do
+            timeout 120 steamvr "$sub" 2>&1 | tail -n 5 | sed "s/^/[steamvr $sub] /"
+        done
+    fi
+fi
+
 STEAMVR=$(find_steamvr) || STEAMVR=""
 if [ -n "$STEAMVR" ]; then
     log "SteamVR: $STEAMVR"
@@ -275,6 +287,11 @@ if [ -z "$STEAM_DIR" ] && [ -f "$STEAM_TARBALL" ] && [ ! -e "$STEAM_ROOT/.instal
 fi
 if [ -n "$STEAM_DIR" ]; then
     log "Steam: $STEAM_DIR"
+    # steam.service's ExecStartPre lines (its health check stays neutralized).
+    mkdir -p "$XDG_RUNTIME_DIR/steam/env"
+    if [ -f /usr/share/deckard/RUNSTEAM.sh ] && [ -d "$STEAM_ROOT" ]; then
+        cp -u /usr/share/deckard/RUNSTEAM.sh "$STEAM_ROOT/"
+    fi
 else
     log "Steam: no Steam client in ~/.local/share/Steam; where the image has it:"
     ls -la /usr/bin/steam 2>&1 | sed 's/^/[steam] /'
@@ -292,10 +309,15 @@ fi
 
 # ------------------------------------------------------------------- session
 # Whether a process with this name runs (PRoot's loader sets the real names).
+# A process that has exited keeps its name until it is reaped: skip those.
 running() {
-    local f
+    local f stat
     for f in /proc/[0-9]*/comm; do
-        [ "$(cat "$f" 2>/dev/null)" = "$1" ] && return 0
+        [ "$(cat "$f" 2>/dev/null)" = "$1" ] || continue
+        stat=$(cat "${f%/comm}/stat" 2>/dev/null) || continue
+        stat=${stat##*") "}
+        case ${stat%% *} in Z | X | x) continue ;; esac
+        return 0
     done
     return 1
 }
@@ -326,61 +348,127 @@ wait_for_vrserver() {
     return 2
 }
 
-# Starts SteamVR as the Frame's steamvr.service does: vrcmd --background
-# --waitforquit, through the image's select_steamvr.sh. That script relies on
-# the Frame's `steamvr` tool; if it gives up, vrcmd is run directly, as the
-# script would (from its own directory). vrstartup.sh is the desktop path: it
-# wants the x86 Steam Linux Runtime, which an ARM image doesn't have.
-start_steamvr() {
-    local vrcmd="$STEAMVR/bin/linuxarm64/vrcmd"
-    local select=/usr/share/deckard/select_steamvr.sh rc
-    if [ -x "$select" ] && [ -x "$vrcmd" ]; then
-        log "starting SteamVR: $select bin/linuxarm64/vrcmd --background --waitforquit"
-        "$select" bin/linuxarm64/vrcmd --background --waitforquit &
-        pids+=($!)
-        rc=0
-        wait_for_vrserver "$!" 60 || rc=$?
-        [ "$rc" = 0 ] && return 0
-        if [ "$rc" = 2 ]; then
-            log "SteamVR: no vrserver after 60s; continuing (see files/logs/steamvr)"
-            return 1
-        fi
-        log "SteamVR: trying vrcmd directly"
+# Runs a SteamVR tool as the Frame's units do: through select_steamvr.sh, or
+# directly from its own directory (S2Q_DIRECT_STEAMVR=1, or no such script).
+# It execs: call it in a subshell.
+steamvr_tool() {
+    local select=/usr/share/deckard/select_steamvr.sh tool=$1
+    shift
+    if [ -x "$select" ] && [ "${S2Q_DIRECT_STEAMVR:-0}" != 1 ]; then
+        exec "$select" "$tool" "$@"
     fi
-    if [ -x "$vrcmd" ]; then
-        log "starting SteamVR: $vrcmd --background --waitforquit"
-        (cd "$(dirname "$vrcmd")" && exec "$vrcmd" --background --waitforquit) &
-    elif [ -x "$STEAMVR/bin/vrstartup.sh" ]; then
-        log "starting SteamVR: $STEAMVR/bin/vrstartup.sh"
-        "$STEAMVR/bin/vrstartup.sh" &
-    else
-        log "SteamVR: no vrcmd or vrstartup.sh in $STEAMVR; not starting it"
+    cd "$STEAMVR/$(dirname "$tool")" && exec "$STEAMVR/$tool" "$@"
+}
+
+# Starts SteamVR as the Frame's steamvr.service does:
+#   ExecStartPre=select_steamvr.sh bin/linuxarm64/vrstartup    (starts vrserver)
+#   ExecStart=select_steamvr.sh bin/linuxarm64/vrcmd --background --waitforquit
+# vrcmd attaches to the server and stays until SteamVR quits; it staying up is
+# what shows the server answers. vrstartup.sh is the desktop path, kept for
+# layouts other than the Frame's: it wants the x86 Steam Linux Runtime.
+start_steamvr() {
+    local rc pid i direct prefer_direct=0
+    if [ ! -e "$STEAMVR/bin/linuxarm64/vrstartup" ]; then
+        if [ -x "$STEAMVR/bin/vrstartup.sh" ]; then
+            log "starting SteamVR: $STEAMVR/bin/vrstartup.sh"
+            "$STEAMVR/bin/vrstartup.sh" &
+            pids+=($!)
+            rc=0
+            wait_for_vrserver "$!" 60 || rc=$?
+            return "$rc"
+        fi
+        log "SteamVR: no bin/linuxarm64/vrstartup in $STEAMVR; not starting it"
         return 1
     fi
-    pids+=($!)
+    log "starting SteamVR as steamvr.service does: vrstartup, then vrcmd --background --waitforquit"
+    (steamvr_tool bin/linuxarm64/vrstartup) &
+    pid=$!
     rc=0
-    wait_for_vrserver "$!" 60 || rc=$?
-    [ "$rc" = 0 ] && return 0
-    [ "$rc" = 2 ] && log "SteamVR: no vrserver after 60s; continuing (see files/logs/steamvr)"
+    wait_for_vrserver "$pid" 60 || rc=$?
+    if [ "$rc" = 1 ] && [ -x /usr/share/deckard/select_steamvr.sh ]; then
+        log "SteamVR: trying vrstartup directly"
+        (S2Q_DIRECT_STEAMVR=1 steamvr_tool bin/linuxarm64/vrstartup) &
+        pid=$!
+        rc=0
+        wait_for_vrserver "$pid" 60 || rc=$?
+        prefer_direct=1
+    fi
+    if kill -0 "$pid" 2>/dev/null; then pids+=("$pid"); fi  # if vrstartup stays around
+    if [ "$rc" != 0 ]; then
+        log "SteamVR: vrserver did not start (see files/logs/steamvr)"
+        return 1
+    fi
+    for i in $(seq 1 20); do
+        # Alternate between the Frame's launcher and a direct start, in case
+        # the launcher is what fails; first the one that started vrserver.
+        direct=$(( (i + prefer_direct) % 2 == 0 ? 1 : 0 ))
+        (S2Q_DIRECT_STEAMVR=$direct steamvr_tool bin/linuxarm64/vrcmd --background --waitforquit) &
+        pid=$!
+        sleep 3
+        if kill -0 "$pid" 2>/dev/null; then
+            pids+=("$pid")
+            log "SteamVR: vrserver is answering"
+            return 0
+        fi
+        if ! running vrserver; then
+            log "SteamVR: vrserver stopped (see files/logs/steamvr)"
+            return 1
+        fi
+        sleep 2
+    done
+    log "SteamVR: vrserver runs, but vrcmd could not attach to it"
     return 1
+}
+
+# Prints `export` lines for a unit file's Environment= settings, leaving out
+# the names given after the file.
+unit_env() {
+    command -v python3 >/dev/null || return 0
+    python3 - "$@" <<'UNIT_ENV_PY'
+import shlex, sys
+unit, skip = sys.argv[1], set(sys.argv[2:])
+try:
+    lines = open(unit).read().splitlines()
+except OSError:
+    sys.exit(0)
+for line in lines:
+    if not line.startswith("Environment="):
+        continue
+    for item in shlex.split(line[len("Environment="):]):
+        key, sep, value = item.partition("=")
+        if sep and key.replace("_", "a").isalnum() and key.isascii() and key not in skip:
+            print("export %s=%s" % (key, shlex.quote(value)))
+UNIT_ENV_PY
 }
 
 if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ]; then
     start_steamvr || true
 fi
 
+# As the Frame's gamescope-session runs it.
+GAMESCOPE=(gamescope --allow-deferred-backend --backend openvr)
+
 if [ -n "${S2Q_SESSION_CMD:-}" ]; then
     session=(bash -c "$S2Q_SESSION_CMD")
 elif [ -n "$STEAM_DIR" ] && command -v gamescope >/dev/null; then
+    # steam.service's Environment= lines, for Steam (gamescope passes them on).
+    # Left out: CPU masks for the Frame's cores (Android confines the app's
+    # cores) and systemd launch scopes (there is no systemd here).
+    steam_env=$(unit_env /usr/lib/systemd/user/steam.service STEAM_LAUNCH_WRAPPER_AFFINITY_LIST \
+        STEAM_DESKTOP_APP_AFFINITY_LIST STEAM_LAUNCH_WRAPPER_SCOPE)
+    if [ -n "$steam_env" ]; then
+        eval "$steam_env"
+        log "Steam environment from steam.service: $(printf '%s\n' "$steam_env" | sed 's/^export \([^=]*\)=.*/\1/' | tr '\n' ' ')"
+    fi
     if [ -f "$STEAM_DIR/RUNSTEAM.sh" ]; then
-        session=(gamescope --backend openvr -- "$SELECT_STEAM" RUNSTEAM.sh)
+        session=("${GAMESCOPE[@]}" -- "$SELECT_STEAM" RUNSTEAM.sh)
     else
         # The image also ships RUNSTEAM.sh in /usr/share/deckard: run it from
         # the Steam directory, as select_steam.sh would run its own copy.
-        session=(gamescope --backend openvr -- bash -c 'cd "$1" && exec /usr/share/deckard/RUNSTEAM.sh' _ "$STEAM_DIR")
+        session=("${GAMESCOPE[@]}" -- bash -c 'cd "$1" && exec /usr/share/deckard/RUNSTEAM.sh' _ "$STEAM_DIR")
     fi
 elif command -v gamescope >/dev/null && command -v steam >/dev/null; then
-    session=(gamescope --backend openvr -- steam -steamos3 -steampal -steamdeck -gamepadui)
+    session=("${GAMESCOPE[@]}" -- steam -steamos3 -steampal -steamdeck -gamepadui)
 elif command -v steam >/dev/null; then
     session=(steam -gamepadui)
 else
