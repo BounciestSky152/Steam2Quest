@@ -31,6 +31,7 @@ object ProotCommand {
      */
     val NEUTRALIZED = listOf(
         "/usr/share/deckard/steamvr-health-check",
+        "/usr/share/deckard/steam-health-check",  // where the Frame's 0.3.0 image has it
         "/usr/bin/steam-health-check",
     )
 

@@ -239,6 +239,7 @@ class CoreTest {
     fun buildsProotCommand() {
         Files.createDirectories(layout.rootfs.resolve("usr/share/deckard"))
         Files.write(layout.rootfs.resolve("usr/share/deckard/steamvr-health-check"), byteArrayOf())
+        Files.write(layout.rootfs.resolve("usr/share/deckard/steam-health-check"), byteArrayOf())
         val launch = ProotCommand.build(layout, listOf("/bin/bash", "/opt/steam2quest/session/s2q-session"))
         val a = launch.argv
         assertEquals(layout.proot.toString(), a[0])
@@ -251,6 +252,7 @@ class CoreTest {
         assertTrue("${layout.shm}:/dev/shm" in binds)
         assertTrue("${layout.logs}:/var/log/steam2quest" in binds)
         assertTrue("${layout.overlay.resolve("session/noop")}:/usr/share/deckard/steamvr-health-check" in binds)
+        assertTrue("${layout.overlay.resolve("session/noop")}:/usr/share/deckard/steam-health-check" in binds)
         assertFalse(binds.any { it.endsWith(":/usr/bin/steam-health-check") })  // not in this rootfs
         // Guest command runs from a clean environment, after all PRoot options.
         val envAt = a.indexOf("/usr/bin/env")
