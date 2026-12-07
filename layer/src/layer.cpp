@@ -1420,7 +1420,9 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     pi.pImageIndices = real_idx.data();
     std::vector<VkResult> results(real_sc.size(), VK_SUCCESS);
     pi.pResults = results.data();
-    if (owner) {
+    if (owner && result == VK_SUCCESS) {
+        // Our submission waited on the app's semaphores and signals this one.
+        // (If it failed, it consumed nothing: the original waits still stand.)
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &owner->done;
     }
