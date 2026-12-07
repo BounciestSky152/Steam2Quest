@@ -178,6 +178,25 @@ jobs:
           cmake --build build/bridge
           android/proot/make-test-rootfs.sh build/test-rootfs build/bridge/s2q-bridge-probe
 
+      # The test rootfs has no Python, so check the session's OpenVR
+      # registration (runtime path, driver, settings) on the host.
+      - name: Check the session's OpenVR registration
+        run: |
+          home=$(mktemp -d)
+          sed -n "/<<'PY'\$/,/^PY\$/p" android/app/src/main/assets/guest/session/s2q-session | sed '1d;$d' > "$home/reg.py"
+          HOME="$home" python3 "$home/reg.py" /opt/steam2quest/driver/steam2quest /opt/steamvr
+          HOME="$home" python3 - <<'PYEOF'
+          import json, os
+          home = os.environ["HOME"]
+          p = json.load(open(os.path.join(home, ".config/openvr/openvrpaths.vrpath")))
+          assert p["runtime"][0] == "/opt/steamvr", p
+          assert p["external_drivers"] == ["/opt/steam2quest/driver/steam2quest"], p
+          assert p["log"] == ["/var/log/steam2quest/steamvr"], p
+          s = json.load(open(os.path.join(home, ".config/openvr/config/steamvr.vrsettings")))
+          assert s["steamvr"]["forcedDriver"] == "steam2quest", s
+          print("OpenVR registration ok")
+          PYEOF
+
       - name: Make a runtime bundle from the test rootfs with s2q-image
         run: |
           truncate -s 256M build/test-rootfs.btrfs

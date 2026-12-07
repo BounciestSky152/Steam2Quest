@@ -132,10 +132,11 @@ else
 fi
 
 if [ -f "$DRIVER_DIR/driver.vrdrivermanifest" ] && command -v python3 >/dev/null; then
-    python3 - "$DRIVER_DIR" <<'PY'
+    mkdir -p /var/log/steam2quest/steamvr
+    python3 - "$DRIVER_DIR" "$STEAMVR" <<'PY'
 import json, os, sys
 
-driver = sys.argv[1]
+driver, steamvr = sys.argv[1], sys.argv[2]
 home = os.path.expanduser("~")
 paths_file = os.path.join(home, ".config", "openvr", "openvrpaths.vrpath")
 
@@ -159,6 +160,13 @@ drivers.append(driver)
 paths["external_drivers"] = drivers
 paths.setdefault("version", 1)
 paths.setdefault("jsonid", "vrpathreg")
+# Without a runtime entry, OpenVR apps (gamescope's openvr backend among them)
+# fail with "Installation Not Found".
+if steamvr:
+    paths["runtime"] = [steamvr] + [r for r in paths.get("runtime") or [] if r != steamvr]
+# SteamVR's own logs (vrserver.txt, vrcompositor.txt, ...) go where the app
+# can read them: files/logs/steamvr.
+paths["log"] = ["/var/log/steam2quest/steamvr"]
 # The Frame keeps SteamVR's settings in ~/.config/openvr/config.
 frame_config = os.path.join(home, ".config", "openvr", "config")
 config_dirs = paths.get("config") or [frame_config]
@@ -175,6 +183,7 @@ for config_dir in dict.fromkeys(config_dirs + [frame_config]):
     save(settings_file, settings)
     print("[s2q-session] forcedDriver=steam2quest in %s" % settings_file)
 print("[s2q-session] registered driver %s" % driver)
+print("[s2q-session] OpenVR runtime: %s" % (paths.get("runtime") or ["(none)"])[0])
 PY
 else
     log "driver: $DRIVER_DIR missing or no python3; SteamVR will not see the headset"
@@ -184,16 +193,61 @@ fi
 # Log the image's own session units so their commands can be mirrored here.
 for d in /usr/lib/systemd/user /etc/systemd/user; do
     [ -d "$d" ] || continue
-    grep -H '^ExecStart=' "$d"/*.service 2>/dev/null \
-        | grep -Ei 'steam|vr|gamescope|deckard' | sed 's/^/[unit] /' | head -n 40
+    grep -HE '^(ExecStart|ExecStartPre|Environment|EnvironmentFile)=' "$d"/*.service 2>/dev/null \
+        | grep -Ei 'steam|vr|gamescope|deckard' | sed 's/^/[unit] /' | head -n 80
 done
 
 # ------------------------------------------------------------------- session
-if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ] && [ -x "$STEAMVR/bin/vrstartup.sh" ]; then
-    log "starting SteamVR"
-    "$STEAMVR/bin/vrstartup.sh" &
+# Starts SteamVR as the Frame's steamvr.service does: vrcmd in the background,
+# through the image's own launcher if it has one. vrstartup.sh is the desktop
+# path; it wants the x86 Steam Linux Runtime, which an ARM image doesn't have.
+# Whether a process with this name runs (PRoot's loader sets the real names).
+running() {
+    local f
+    for f in /proc/[0-9]*/comm; do
+        [ "$(cat "$f" 2>/dev/null)" = "$1" ] && return 0
+    done
+    return 1
+}
+
+start_steamvr() {
+    local vrcmd="$STEAMVR/bin/linuxarm64/vrcmd"
+    local select=/usr/share/deckard/select_steamvr.sh
+    if [ -x "$select" ] && [ -x "$vrcmd" ]; then
+        log "starting SteamVR: $select bin/linuxarm64/vrcmd --background --waitforquit"
+        "$select" bin/linuxarm64/vrcmd --background --waitforquit &
+    elif [ -x "$vrcmd" ]; then
+        log "starting SteamVR: $vrcmd --background --waitforquit"
+        LD_LIBRARY_PATH="$STEAMVR/bin/linuxarm64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$vrcmd" --background --waitforquit &
+    elif [ -x "$STEAMVR/bin/vrstartup.sh" ]; then
+        log "starting SteamVR: $STEAMVR/bin/vrstartup.sh"
+        "$STEAMVR/bin/vrstartup.sh" &
+    else
+        log "SteamVR: no vrcmd or vrstartup.sh in $STEAMVR; not starting it"
+        return 1
+    fi
     pids+=($!)
-    sleep 3
+    # gamescope's openvr backend needs vrserver up: wait for it (or give up).
+    local i
+    for i in $(seq 1 60); do
+        if running vrserver; then
+            log "SteamVR: vrserver is running"
+            return 0
+        fi
+        if ! kill -0 "${pids[-1]}" 2>/dev/null; then
+            wait "${pids[-1]}"
+            log "SteamVR: the launcher exited with status $? before vrserver started"
+            return 1
+        fi
+        sleep 1
+    done
+    log "SteamVR: no vrserver after 60s; continuing (see files/logs/steamvr)"
+    return 1
+}
+
+if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ]; then
+    start_steamvr || true
 fi
 
 if [ -n "${S2Q_SESSION_CMD:-}" ]; then

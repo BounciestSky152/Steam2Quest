@@ -120,6 +120,7 @@ check kernel x86_64
 check probe_without_bridge 2
 check done yes
 printf '%s\n' "$log" | grep -q '^CHECK nameservers=[1-9]' || fail "no nameservers in the guest's resolv.conf"
+printf '%s\n' "$log" | grep -q 'SteamVR: vrserver is running' || fail "the stand-in SteamVR did not start"
 printf '%s\n' "$log" | grep -q 'session exited with status 0' || fail "session did not exit cleanly"
 if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then fail "the app crashed"; fi
 echo "E2E PASSED"

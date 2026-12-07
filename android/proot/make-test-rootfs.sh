@@ -57,4 +57,21 @@ mkdir -p "$out/usr/lib"
 mv "$out/usr/lib-os-release" "$out/usr/lib/os-release"
 ln -s ../usr/lib/os-release "$out/etc/os-release"
 
+# A stand-in SteamVR, laid out like the Frame's: the session starts
+# bin/linuxarm64/vrcmd --background --waitforquit and waits for a process
+# named vrserver.
+vr="$out/opt/steamvr/bin/linuxarm64"
+mkdir -p "$vr"
+cat > "$vr/vrcmd" <<'EOF'
+#!/bin/sh
+echo "stand-in vrcmd $*"
+"$(dirname "$0")/vrserver" &
+wait
+EOF
+cat > "$vr/vrserver" <<'EOF'
+#!/bin/sh
+while :; do sleep 1; done
+EOF
+chmod 755 "$vr/vrcmd" "$vr/vrserver"
+
 echo "test rootfs in $out ($(du -sh "$out" | cut -f1))"

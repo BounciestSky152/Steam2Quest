@@ -122,6 +122,9 @@ class ProotIntegrationTest {
         assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
         // The session script's own bridge check, before the session command.
         assertTrue("[s2q-session] probe: tracking ok" in log, log)
+        // SteamVR is started as the Frame starts it, and the session waits for vrserver.
+        assertTrue("starting SteamVR: /opt/steamvr/bin/linuxarm64/vrcmd --background --waitforquit" in log, log)
+        assertTrue("SteamVR: vrserver is running" in log, log)
     }
 
     private fun run(vararg cmd: String) {
