@@ -17,11 +17,17 @@ set -euo pipefail
 apk=${1:?usage: emulator-e2e.sh APK BUNDLE}
 bundle=${2:?usage: emulator-e2e.sh APK BUNDLE}
 pkg=io.github.bounciestsky152.steam2quest
+activity=$pkg/io.github.steam2quest.MainActivity   # the code's namespace differs from the app id
 fail() { echo "E2E FAILED: $*" >&2; dump; exit 1; }
 as_app() { adb shell run-as "$pkg" "$@"; }
 dump() {
     echo "----- session.log -----"; as_app cat files/logs/session.log 2>/dev/null || true
     echo "----- logcat -----"; adb logcat -d -s Steam2Quest:V AndroidRuntime:E ActivityManager:W 2>/dev/null | tail -n 80 || true
+}
+start() {  # am start ignores errors in its exit status
+    local out
+    out=$(adb shell am start "$@" -n "$activity" 2>&1 | tr -d '\r')
+    case "$out" in *Error*) fail "am start: $out" ;; esac
 }
 wait_until() {  # seconds, description, command...
     local secs=$1 what=$2; shift 2
@@ -41,13 +47,13 @@ adb install -r -t "$apk"
 adb logcat -c || true
 
 echo "== copy the bundle into app storage"
-adb shell am start -W -n "$pkg/.MainActivity" >/dev/null   # creates the data directories
+start -W   # creates the data directories
 adb exec-in run-as "$pkg" sh -c 'mkdir -p files && cat > files/test-bundle.tar.gz' < "$bundle"
 size=$(as_app stat -c %s files/test-bundle.tar.gz | tr -d '\r')
 [ "$size" = "$(stat -c %s "$bundle")" ] || fail "bundle copy is $size bytes"
 
 echo "== install it through the app"
-adb shell am start -n "$pkg/.MainActivity" --es s2q.install test-bundle.tar.gz >/dev/null
+start --es s2q.install test-bundle.tar.gz
 wait_until 180 "the runtime install" as_app test -f files/runtime/manifest.json
 as_app ls files/runtime/rootfs/bin/bash >/dev/null || fail "rootfs not unpacked"
 echo "installed: $(as_app cat files/runtime/manifest.json | tr -d '\r' | grep -o '"description": *"[^"]*"')"
@@ -68,7 +74,7 @@ echo "CHECK kernel=$(uname -m)"
 /usr/bin/s2q-bridge-probe --timeout 1 >/dev/null 2>&1; echo "CHECK probe_without_bridge=$?"
 echo "CHECK done=yes"
 EOF
-adb shell am start -n "$pkg/.MainActivity" --ez s2q.start_guest true >/dev/null
+start --ez s2q.start_guest true
 wait_until 180 "the session to finish" sh -c "adb shell run-as $pkg cat files/logs/session.log | grep -q 'session exited with status'"
 
 log=$(as_app cat files/logs/session.log | tr -d '\r')
