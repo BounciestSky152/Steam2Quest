@@ -37,7 +37,11 @@ class GuestSession(private val context: Context) {
         layout.writeResolvConf(dnsServers())
         trimLog()
 
-        val launch = ProotCommand.build(layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"))
+        // The headset's time zone, so Steam's clock matches it (the image's own
+        // default is another zone).
+        val env = ProotCommand.defaultGuestEnv() + ("TZ" to java.util.TimeZone.getDefault().id)
+        val launch = ProotCommand.build(
+            layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"), guestEnv = env)
         val log = layout.sessionLog.toFile()
         log.appendText("\n=== ${timestamp()} starting session ===\n")
         val pb = ProcessBuilder(launch.argv)

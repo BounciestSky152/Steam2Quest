@@ -70,6 +70,44 @@ for mesa in "${S2Q_MESA:-}" "$HOME/.local/share/steam2quest/mesa" "$S2Q/mesa"; d
     fi
 done
 
+# Prints `export` lines for a systemd EnvironmentFile (KEY=VALUE lines, # or ;
+# comments, values optionally quoted), leaving out the names given after it.
+env_file() {
+    command -v python3 >/dev/null || return 0
+    python3 - "$@" <<'ENV_FILE_PY'
+import shlex, sys
+path, skip = sys.argv[1], set(sys.argv[2:])
+try:
+    lines = open(path).read().splitlines()
+except OSError:
+    sys.exit(0)
+for line in lines:
+    line = line.strip()
+    if not line or line[0] in "#;" or "=" not in line:
+        continue
+    key, value = (part.strip() for part in line.split("=", 1))
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            words = []
+        if len(words) == 1:
+            value = words[0]
+    ok = key.isascii() and key.replace("_", "a").isalnum() and not key[0].isdigit()
+    if ok and key not in skip:
+        print("export %s=%s" % (key, shlex.quote(value)))
+ENV_FILE_PY
+}
+
+# The Frame's steamvr, steam and gamescope-session units all read this file:
+# GL version overrides for Zink, TU_DEBUG flags for vrcompositor. Its GPU
+# driver choices are left out: the session picked the Turnip above.
+mesa_env=$(env_file /usr/share/deckard/mesavars.sh VK_ICD_FILENAMES VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE)
+if [ -n "$mesa_env" ]; then
+    eval "$mesa_env"
+    log "GPU: settings from mesavars.sh: $(printf '%s\n' "$mesa_env" | sed 's/^export \([^=]*\)=.*/\1/' | tr '\n' ' ')"
+fi
+
 # Frame capture layer for vrcompositor (see docs/ARCHITECTURE.md#frames). It
 # is an implicit layer, so it loads into vrcompositor however that is started;
 # it only acts in the process named by S2Q_CAPTURE_PROCESS.
