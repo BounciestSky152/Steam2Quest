@@ -59,8 +59,12 @@ not affiliated with Valve or Meta.
 2. Build a bundle on a Linux machine (or WSL2):
    ```bash
    cd tools/s2q-image
-   python3 -m s2q_image bundle ~/Downloads/steamframe-oobe-repair-*.img.bz2 -o steamframe-runtime.tar.gz
+   sudo python3 -m s2q_image bundle ~/Downloads/steamframe-oobe-repair-*.img.bz2 -o steamframe-runtime.tar.gz
    ```
+   Use sudo: the Frame's image has compressed files that only the kernel reads
+   correctly, and as root the tool loop-mounts it. Without root it falls back to
+   `btrfs restore`, which fails on them. For the 0.3.0 image the bundle is about
+   3.8 GB and unpacks to about 8.5 GB on the headset.
 3. Install the APK (from CI artifacts, or [build it](docs/BUILDING.md)) and copy the bundle over:
    ```bash
    adb install -r app-debug.apk
@@ -69,6 +73,7 @@ not affiliated with Valve or Meta.
    adb push steamframe-runtime.tar.gz /sdcard/Download/
    ```
 4. Open **Steam2Quest** in the headset. Tap **Install runtime…**, pick the bundle, then tap **Start**.
+   The install needs about 13 GB free. Afterwards you can delete the bundle from Download.
 
 ## Verified so far
 
