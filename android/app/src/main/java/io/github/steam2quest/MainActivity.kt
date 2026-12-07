@@ -3,6 +3,7 @@ package io.github.steam2quest
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -18,6 +19,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import io.github.steam2quest.core.InstallCancelled
 import io.github.steam2quest.core.RuntimeInstaller
+import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
 
@@ -51,6 +53,36 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
+        if (savedInstanceState == null) handleDebugIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        handleDebugIntent(intent)
+    }
+
+    /**
+     * Debuggable builds only: lets tests drive the app over adb without the
+     * file picker, e.g.
+     *   am start -n <pkg>/.MainActivity --es s2q.install test-bundle.tar.gz
+     *   am start -n <pkg>/.MainActivity --ez s2q.start_guest true
+     * The bundle must already be in the app's files directory.
+     */
+    private fun handleDebugIntent(intent: Intent?) {
+        if (intent == null || applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        intent.getStringExtra(EXTRA_DEBUG_INSTALL)?.let { name ->
+            val file = File(filesDir, name).canonicalFile
+            if (file.parentFile == filesDir.canonicalFile && file.isFile) {
+                Log.i(S2q.TAG, "debug: installing $file")
+                install(Uri.fromFile(file))
+            } else {
+                Log.w(S2q.TAG, "debug: no bundle named $name in $filesDir")
+            }
+        }
+        if (intent.getBooleanExtra(EXTRA_DEBUG_START_GUEST, false)) {
+            Log.i(S2q.TAG, "debug: starting the guest session")
+            SessionService.start(this)
+        }
     }
 
     override fun onResume() {
@@ -215,5 +247,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_BUNDLE = 1
+        private const val EXTRA_DEBUG_INSTALL = "s2q.install"
+        private const val EXTRA_DEBUG_START_GUEST = "s2q.start_guest"
     }
 }

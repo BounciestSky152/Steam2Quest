@@ -20,7 +20,9 @@ android {
         versionName = "0.1.0"
 
         ndk {
-            abiFilters += "arm64-v8a"
+            // The Quest is arm64. CI adds x86_64 (-Ps2q.abis=arm64-v8a,x86_64)
+            // to run the app in an emulator.
+            abiFilters += (project.findProperty("s2q.abis") as String? ?: "arm64-v8a").split(",")
         }
         externalNativeBuild {
             cmake {

@@ -9,6 +9,7 @@
 #   S2Q_STEAMVR=/path/to/SteamVR
 #   S2Q_SESSION_CMD="steam -gamepadui"
 #   S2Q_SKIP_STEAMVR=1
+#   S2Q_BRIDGE_WAIT=30          (seconds to wait for the immersive view's bridge)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -86,15 +87,20 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null; 
 fi
 
 # ------------------------------------------------------------------- bridge
-log "waiting for the headset bridge at $BRIDGE"
-for _ in $(seq 1 600); do
-    [ -S "$BRIDGE" ] && break
+wait_s="${S2Q_BRIDGE_WAIT:-300}"
+log "waiting up to ${wait_s}s for the headset bridge at $BRIDGE"
+end=$(( $(date +%s) + wait_s ))
+while [ ! -S "$BRIDGE" ] && [ "$(date +%s)" -lt "$end" ]; do
     sleep 0.5
 done
 if [ -S "$BRIDGE" ]; then
-    log "bridge is up"
+    log "bridge socket is there"
+    # Proves the guest reaches the app: socket, shared memory, live tracking.
+    if [ -x "$S2Q/bin/s2q-bridge-probe" ]; then
+        "$S2Q/bin/s2q-bridge-probe" --socket "$BRIDGE" --timeout 5 2>&1 | sed 's/^/[s2q-session] /'
+    fi
 else
-    log "no bridge after 5 minutes (is the immersive view open?); continuing"
+    log "no bridge after ${wait_s}s (is the immersive view open?); continuing"
 fi
 
 # ------------------------------------------------------- SteamVR registration

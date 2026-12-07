@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Makes a tiny Linux rootfs for testing the PRoot launch path without a Steam
+# Frame image: static busybox and bash, plus the static s2q-bridge-probe, laid
+# out the way the session script expects (/usr/bin/env, /etc/os-release, the
+# steamos user).
+#
+# Usage: make-test-rootfs.sh OUTDIR PROBE [BUSYBOX] [BASH]
+#   PROBE    a statically linked s2q-bridge-probe (cmake -DS2Q_STATIC_TOOLS=ON)
+#   BUSYBOX  a static busybox   (default /bin/busybox from Debian/Ubuntu busybox-static)
+#   BASH     a static bash      (default /bin/bash-static from bash-static)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+out=${1:?usage: make-test-rootfs.sh OUTDIR PROBE [BUSYBOX] [BASH]}
+probe=${2:?need a static s2q-bridge-probe}
+busybox=${3:-/bin/busybox}
+bash_bin=${4:-/bin/bash-static}
+
+for f in "$probe" "$busybox" "$bash_bin"; do
+    file -L "$f" | grep -q 'statically linked' || { echo "$f is not a static executable" >&2; exit 1; }
+done
+
+rm -rf "$out"
+mkdir -p "$out"/{bin,sbin,usr/bin,usr/sbin,etc,home/steamos,root,tmp,dev,proc,sys,run,var/tmp,opt}
+chmod 1777 "$out/tmp" "$out/var/tmp"
+
+install -m755 "$busybox" "$out/bin/busybox"
+install -m755 "$bash_bin" "$out/bin/bash"
+install -m755 "$probe" "$out/usr/bin/s2q-bridge-probe"
+for applet in $("$busybox" --list); do
+    [ "$applet" = busybox ] || [ "$applet" = bash ] || [ -e "$out/bin/$applet" ] || ln -s busybox "$out/bin/$applet"
+done
+ln -s ../../bin/env "$out/usr/bin/env"
+
+cat > "$out/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+steamos:x:1000:1000:Steam OS user:/home/steamos:/bin/bash
+EOF
+cat > "$out/etc/group" <<'EOF'
+root:x:0:
+wheel:x:998:steamos
+steamos:x:1000:
+EOF
+cat > "$out/usr/lib-os-release" <<'EOF'
+NAME="Steam2Quest test rootfs"
+PRETTY_NAME="Steam2Quest test rootfs"
+ID=s2q-test
+ID_LIKE=arch
+VARIANT_ID=test
+VERSION_ID=0
+BUILD_ID=test
+EOF
+mkdir -p "$out/usr/lib"
+mv "$out/usr/lib-os-release" "$out/usr/lib/os-release"
+ln -s ../usr/lib/os-release "$out/etc/os-release"
+
+echo "test rootfs in $out ($(du -sh "$out" | cut -f1))"

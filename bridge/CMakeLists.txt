@@ -20,6 +20,17 @@ if(S2Q_BRIDGE_TOOLS AND NOT ANDROID)
   add_executable(s2q-bridge-sim tools/s2q_bridge_sim.cpp)
   target_link_libraries(s2q-bridge-sim PRIVATE s2q_bridge m)
 
+  # Runs inside the guest to check that the app's bridge is reachable.
+  add_executable(s2q-bridge-probe tools/s2q_bridge_probe.cpp)
+  target_link_libraries(s2q-bridge-probe PRIVATE s2q_bridge)
+
+  # Static tools run in any rootfs (the PRoot test rootfs, the Frame userland).
+  option(S2Q_STATIC_TOOLS "Link the bridge simulator and probe statically" OFF)
+  if(S2Q_STATIC_TOOLS)
+    target_link_options(s2q-bridge-sim PRIVATE -static)
+    target_link_options(s2q-bridge-probe PRIVATE -static)
+  endif()
+
   # The protocol header must also compile as plain C (static asserts included).
   add_library(s2q_bridge_c_check OBJECT tests/c_check.c)
   target_include_directories(s2q_bridge_c_check PRIVATE include)

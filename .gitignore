@@ -3,7 +3,6 @@
 build*/
 *.o
 *.so
-!android/app/src/main/jniLibs/**/*.so
 
 # Python
 __pycache__/
@@ -38,5 +37,7 @@ steamframe-*
 # Small test fixtures made by s2q-image
 !android/core/src/test/resources/*.tar.gz
 
-# Driver copied into the APK by CI
+# Built into the APK by CI (android/proot/build-proot.sh, driver, tools)
+android/app/src/main/jniLibs/
+android/app/src/main/assets/guest/bin/
 android/app/src/main/assets/guest/driver/steam2quest/

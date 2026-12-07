@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package io.github.steam2quest.core
+
+import org.junit.After
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+/**
+ * Runs the app's real launch path on Linux: ProotCommand's command line with
+ * a real PRoot, the real session script from the app's assets, and the
+ * bridge simulator standing in for the immersive view.
+ *
+ * Needs (CI sets them up, see .github/workflows/build.yml):
+ *   S2Q_TEST_PROOT   directory with `proot` and `loader` (build-proot.sh --host)
+ *   S2Q_TEST_ROOTFS  a rootfs from make-test-rootfs.sh
+ *   S2Q_TEST_TOOLS   directory with static `s2q-bridge-sim` and `s2q-bridge-probe`
+ * Skipped otherwise.
+ */
+class ProotIntegrationTest {
+    private val prootDir = System.getenv("S2Q_TEST_PROOT")
+    private val rootfsDir = System.getenv("S2Q_TEST_ROOTFS")
+    private val toolsDir = System.getenv("S2Q_TEST_TOOLS")
+    private lateinit var tmp: Path
+    private var sim: Process? = null
+
+    @Before
+    fun setUp() {
+        assumeTrue("S2Q_TEST_PROOT, S2Q_TEST_ROOTFS and S2Q_TEST_TOOLS not set",
+            prootDir != null && rootfsDir != null && toolsDir != null)
+        tmp = Files.createTempDirectory("s2q-proot")
+    }
+
+    @After
+    fun tearDown() {
+        sim?.destroyForcibly()
+        if (::tmp.isInitialized) deleteTree(tmp)
+    }
+
+    @Test
+    fun sessionRunsInsideTheGuest() {
+        // nativeLibraryDir as Android lays it out.
+        val native = Files.createDirectories(tmp.resolve("native"))
+        Files.createSymbolicLink(native.resolve("libproot.so"), Paths.get(prootDir!!, "proot"))
+        Files.createSymbolicLink(native.resolve("libproot-loader.so"), Paths.get(prootDir, "loader"))
+        val layout = RuntimeLayout(tmp.resolve("files"), native, tmp.resolve("cache"))
+        assertTrue(layout.hasProot)
+
+        // The installed runtime, plus a health check that must never run.
+        run("cp", "-a", "$rootfsDir/.", Files.createDirectories(layout.rootfs).toString())
+        val healthCheck = layout.rootfs.resolve("usr/bin/steam-health-check")
+        Files.write(healthCheck, "#!/bin/sh\necho DANGER-health-check-ran\nexit 3\n".toByteArray())
+        healthCheck.toFile().setExecutable(true)
+
+        layout.prepareGuestDirs()
+        layout.writeResolvConf(listOf("192.0.2.53"))
+
+        // What GuestAssets copies from the APK.
+        val assets = Paths.get("../app/src/main/assets/guest").toAbsolutePath().normalize()
+        run("cp", "-a", "$assets/session", layout.overlay.toString())
+        Files.createDirectories(layout.overlay.resolve("bin"))
+        Files.copy(Paths.get(toolsDir!!, "s2q-bridge-probe"), layout.overlay.resolve("bin/s2q-bridge-probe"))
+        layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
+
+        val selftest = layout.overlay.resolve("session/selftest")
+        Files.write(selftest, SELFTEST.toByteArray())
+        selftest.toFile().setExecutable(true)
+        val conf = Files.createDirectories(layout.home.resolve(".config/steam2quest")).resolve("session.conf")
+        Files.write(conf, "S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\n".toByteArray())
+
+        // The immersive view's side of the bridge.
+        sim = ProcessBuilder(Paths.get(toolsDir, "s2q-bridge-sim").toString(),
+            "--socket", layout.bridgeSocket.toString(), "--seconds", "90")
+            .redirectErrorStream(true).redirectOutput(tmp.resolve("sim.log").toFile()).start()
+        waitFor { Files.exists(layout.bridgeSocket) }
+
+        val launch = ProotCommand.build(layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"))
+        val pb = ProcessBuilder(launch.argv).directory(layout.base.toFile()).redirectErrorStream(true)
+        pb.environment().putAll(launch.env)
+        pb.environment()["S2Q_TEST_LEAK"] = "host-only"   // must not reach the guest
+        val guest = pb.start()
+        val output = StringBuilder()
+        val reader = Thread { guest.inputStream.bufferedReader().forEachLine { output.appendLine(it) } }
+        reader.start()
+        if (!guest.waitFor(120, TimeUnit.SECONDS)) {
+            guest.destroyForcibly()
+            fail("guest session did not finish:\n$output")
+        }
+        reader.join(5000)
+        val log = output.toString()
+        println(log)
+
+        val checks = Regex("""^CHECK (\w+)=(.*)$""", RegexOption.MULTILINE)
+            .findAll(log).associate { it.groupValues[1] to it.groupValues[2].trim() }
+        fun check(name: String, expected: String) = assertEquals(expected, checks[name], "CHECK $name\n$log")
+
+        assertEquals(0, guest.exitValue(), log)
+        check("uid", "1000")
+        check("gid", "1000")
+        check("user", "steamos")
+        check("home", "/home/steamos")
+        check("pwd", "/home/steamos")
+        check("xdg", "/run/user/1000")
+        check("resolv", "1")
+        check("leak", "0")
+        check("health", "0")
+        check("hardlink", "x")
+        check("socket", "yes")
+        check("shm", "ok")
+        check("probe", "0")
+        check("done", "yes")
+        assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
+        // The session script's own bridge check, before the session command.
+        assertTrue("[s2q-session] probe: tracking ok" in log, log)
+    }
+
+    private fun run(vararg cmd: String) {
+        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        assertEquals(0, p.waitFor(), "${cmd.joinToString(" ")}: $out")
+    }
+
+    private fun waitFor(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!condition()) {
+            if (System.nanoTime() > deadline) fail("timed out; simulator log:\n" + tmp.resolve("sim.log").toFile().readText())
+            Thread.sleep(50)
+        }
+    }
+
+    companion object {
+        /** Runs as the session command, inside the guest. */
+        private val SELFTEST = """
+            #!/bin/sh
+            echo "CHECK uid=${'$'}(id -u)"
+            echo "CHECK gid=${'$'}(id -g)"
+            echo "CHECK user=${'$'}(id -un)"
+            echo "CHECK home=${'$'}HOME"
+            echo "CHECK pwd=${'$'}(pwd)"
+            echo "CHECK xdg=${'$'}XDG_RUNTIME_DIR"
+            echo "CHECK resolv=${'$'}(grep -c 192.0.2.53 /etc/resolv.conf)"
+            echo "CHECK leak=${'$'}(env | grep -c S2Q_TEST_LEAK)"
+            /usr/bin/steam-health-check
+            echo "CHECK health=${'$'}?"
+            echo x > /tmp/a && ln /tmp/a /tmp/b && echo "CHECK hardlink=${'$'}(cat /tmp/b)"
+            [ -S /run/steam2quest/bridge.sock ] && echo "CHECK socket=yes"
+            touch /dev/shm/s2q-test && echo "CHECK shm=ok"
+            /opt/steam2quest/bin/s2q-bridge-probe --timeout 5
+            echo "CHECK probe=${'$'}?"
+            echo "CHECK done=yes"
+        """.trimIndent() + "\n"
+    }
+}
