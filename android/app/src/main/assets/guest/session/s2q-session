@@ -164,9 +164,14 @@ find_steamvr() {
 }
 
 # steamvr.service's other ExecStartPre lines, before it picks a SteamVR
-# (failures ignored, as there): clear SteamVR's cache, apply a pending SteamVR
-# path change, merge down SteamVR's update overlays.
+# (failures ignored, as there): first-start setup (a default
+# openvrpaths.vrpath, SteamVR as the OpenXR runtime), clear SteamVR's cache,
+# apply a pending SteamVR path change, merge down SteamVR's update overlays.
+# The driver registration below then adds to the default openvrpaths.vrpath.
 if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ]; then
+    if [ -f /usr/share/deckard/steamvr_first_init.sh ]; then
+        timeout 120 bash /usr/share/deckard/steamvr_first_init.sh 2>&1 | tail -n 5 | sed 's/^/[steamvr_first_init] /'
+    fi
     rm -rf "$HOME/.cache/SteamVR"
     if command -v steamvr >/dev/null; then
         for sub in apply-setpath merge-down-overlays; do
@@ -287,8 +292,12 @@ if [ -z "$STEAM_DIR" ] && [ -f "$STEAM_TARBALL" ] && [ ! -e "$STEAM_ROOT/.instal
 fi
 if [ -n "$STEAM_DIR" ]; then
     log "Steam: $STEAM_DIR"
-    # steam.service's ExecStartPre lines (its health check stays neutralized).
+    # steam.service's ExecStartPre lines (its health check stays neutralized):
+    # the launch wrapper's default game environment, and RUNSTEAM.sh.
     mkdir -p "$XDG_RUNTIME_DIR/steam/env"
+    if [ -f /usr/share/deckard/steam_launch_wrapper_env_defaults.txt ]; then
+        cp /usr/share/deckard/steam_launch_wrapper_env_defaults.txt "$XDG_RUNTIME_DIR/steam/env/gfx.txt"
+    fi
     if [ -f /usr/share/deckard/RUNSTEAM.sh ] && [ -d "$STEAM_ROOT" ]; then
         cp -u /usr/share/deckard/RUNSTEAM.sh "$STEAM_ROOT/"
     fi

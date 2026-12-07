@@ -740,17 +740,23 @@ void PlayHaptics(App &app) {
     }
 }
 
-// True if the display changed enough to tell SteamVR (ignores float jitter).
+// True if the display changed enough to tell SteamVR. The runtime's eye poses
+// jitter by a fraction of a millimetre (the Quest 3 reports IPD 63.7, 63.8,
+// 63.7 mm within seconds), and every update is pushed on to SteamVR (eye
+// transforms, projection, render size): changes smaller than these are
+// ignored. They add up against the last display sent, so drift still goes out.
 bool DisplayChanged(const s2q_display &a, const s2q_display &b) {
-    auto near = [](float x, float y) { return std::fabs(x - y) < 1.0e-4f; };
+    constexpr float kMetres = 0.5e-3f, kRadians = 2.0e-3f;
+    auto near = [](float x, float y, float tolerance) { return std::fabs(x - y) < tolerance; };
     if (a.eye_width != b.eye_width || a.eye_height != b.eye_height) return true;
-    if (std::fabs(a.refresh_hz - b.refresh_hz) > 0.5f || !near(a.ipd_m, b.ipd_m)) return true;
+    if (std::fabs(a.refresh_hz - b.refresh_hz) > 0.5f || !near(a.ipd_m, b.ipd_m, kMetres)) return true;
     for (int e = 0; e < 2; e++) {
         for (int i = 0; i < 4; i++)
-            if (!near(a.fov[e][i], b.fov[e][i]) || !near(a.eye_pose[e].orientation[i], b.eye_pose[e].orientation[i]))
+            if (!near(a.fov[e][i], b.fov[e][i], kRadians) ||
+                !near(a.eye_pose[e].orientation[i], b.eye_pose[e].orientation[i], kRadians))
                 return true;
         for (int i = 0; i < 3; i++)
-            if (!near(a.eye_pose[e].position[i], b.eye_pose[e].position[i])) return true;
+            if (!near(a.eye_pose[e].position[i], b.eye_pose[e].position[i], kMetres)) return true;
     }
     return false;
 }
