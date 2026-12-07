@@ -106,6 +106,15 @@ Checking getconf large file support flags work: OK
 EOF
 }
 
+# Fixes for building with bionic's headers, which (unlike glibc's) don't pull
+# in <string.h> indirectly; recent clang makes implicit declarations errors.
+patch_proot() {
+    local f="$1/src/extension/ashmem_memfd/ashmem_memfd.c"
+    if [ -f "$f" ] && ! grep -q '#include <string.h>' "$f"; then
+        sed -i '0,/^#include/s//#include <string.h>\n#include/' "$f"
+    fi
+}
+
 build_abi() {
     local abi=$1 triple
     case "$abi" in
@@ -134,6 +143,7 @@ build_abi() {
     echo "== $abi: proot $PROOT_TAG"
     mkdir -p "$b/proot"
     git -C "$work/proot" archive --format=tar HEAD | tar -x -C "$b/proot"
+    patch_proot "$b/proot"
     # The makefile appends to CPPFLAGS/LDFLAGS with +=, so pass them through
     # the environment: on the command line they would replace its values.
     CPPFLAGS="-I$b/sysroot/include -DARG_MAX=131072 -DVERSION=\\\"${PROOT_TAG#v}-steam2quest\\\"" \
