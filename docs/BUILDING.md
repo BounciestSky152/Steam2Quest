@@ -16,6 +16,13 @@ cd tools/s2q-image && python3 -m unittest discover -s tests -v
 
 ## Bridge and driver (Linux)
 
+On Debian or Ubuntu, this installs the compilers for this section and the
+next (the aarch64 cross compiler is for the headset builds):
+
+```bash
+sudo apt install cmake ninja-build g++ g++-aarch64-linux-gnu libvulkan-dev mesa-vulkan-drivers
+```
+
 ```bash
 cmake -S driver -B build/x86 -G Ninja && cmake --build build/x86 && ctest --test-dir build/x86 --output-on-failure
 ```
@@ -23,7 +30,7 @@ cmake -S driver -B build/x86 -G Ninja && cmake --build build/x86 && ctest --test
 For the headset (the Steam Frame userland is aarch64):
 
 ```bash
-cmake -S driver -B build/arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake" && cmake --build build/arm64
+cmake -S driver -B build/arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_STATIC_TOOLS=ON -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake" && cmake --build build/arm64
 ```
 
 The driver folder ends up in `build/arm64/steam2quest/`. To try the driver
@@ -46,11 +53,8 @@ Then point the driver at the simulator's socket. Either start SteamVR with
 ## Compositor capture layer (Linux)
 
 The layer (`layer/`) is a Vulkan layer for SteamVR's `vrcompositor`. Its test
-runs on Mesa's software Vulkan driver (lavapipe), so it needs no GPU:
-
-```bash
-sudo apt install libvulkan-dev mesa-vulkan-drivers
-```
+runs on Mesa's software Vulkan driver (lavapipe, from `mesa-vulkan-drivers`),
+so it needs no GPU:
 
 ```bash
 cmake -S layer -B build/layer -G Ninja && cmake --build build/layer && ctest --test-dir build/layer --output-on-failure
@@ -94,8 +98,8 @@ mkdir -p android/app/src/main/assets/guest/layer && cp build/layer-arm64/layer/*
 mkdir -p android/app/src/main/assets/guest/mesa && cp -r build/turnip/. android/app/src/main/assets/guest/mesa/
 ```
 
-The guest tools need a static build (`-DS2Q_STATIC_TOOLS=ON` on the arm64
-driver build above):
+The guest tools come from the same arm64 build (`-DS2Q_STATIC_TOOLS=ON` makes
+them static, so they run in any guest):
 
 ```bash
 mkdir -p android/app/src/main/assets/guest/bin && cp build/arm64/bridge/s2q-bridge-probe android/app/src/main/assets/guest/bin/
