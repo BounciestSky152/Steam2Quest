@@ -632,6 +632,21 @@ void PlayHaptics(App &app) {
     }
 }
 
+// True if the display changed enough to tell SteamVR (ignores float jitter).
+bool DisplayChanged(const s2q_display &a, const s2q_display &b) {
+    auto near = [](float x, float y) { return std::fabs(x - y) < 1.0e-4f; };
+    if (a.eye_width != b.eye_width || a.eye_height != b.eye_height) return true;
+    if (std::fabs(a.refresh_hz - b.refresh_hz) > 0.5f || !near(a.ipd_m, b.ipd_m)) return true;
+    for (int e = 0; e < 2; e++) {
+        for (int i = 0; i < 4; i++)
+            if (!near(a.fov[e][i], b.fov[e][i]) || !near(a.eye_pose[e].orientation[i], b.eye_pose[e].orientation[i]))
+                return true;
+        for (int i = 0; i < 3; i++)
+            if (!near(a.eye_pose[e].position[i], b.eye_pose[e].position[i])) return true;
+    }
+    return false;
+}
+
 // Updates the bridge's display description from what the runtime reports.
 void UpdateDisplay(App &app, const XrView views_in_head[2]) {
     s2q_display d = app.display;
@@ -646,7 +661,7 @@ void UpdateDisplay(App &app, const XrView views_in_head[2]) {
     const XrVector3f &l = views_in_head[0].pose.position, &r = views_in_head[1].pose.position;
     d.ipd_m = std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z));
     d.refresh_hz = CurrentRefreshRate(app);
-    if (memcmp(&d, &app.display, sizeof(d)) != 0) {
+    if (DisplayChanged(d, app.display)) {
         app.display = d;
         app.bridge.UpdateDisplay(d);
         LOGI("display: IPD %.1f mm, %.0f Hz", d.ipd_m * 1000.0f, d.refresh_hz);
