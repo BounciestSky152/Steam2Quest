@@ -124,8 +124,35 @@ class Unpacked:
         self.close()
 
 
+# Some distributions (openSUSE, for one) keep admin tools such as btrfs in
+# sbin directories that are not on a normal user's PATH.
+SBIN_DIRS = ("/usr/sbin", "/sbin", "/usr/local/sbin")
+
+BTRFS_MISSING = (
+    "the 'btrfs' program is needed to unpack the filesystem without mounting "
+    "it. Install it (package btrfs-progs; btrfsprogs on openSUSE), or run as "
+    "root so the image can be loop-mounted"
+)
+
+
+def find_tool(name: str, extra_dirs=SBIN_DIRS) -> Optional[str]:
+    """Like shutil.which, but also looks in the sbin directories."""
+    exe = shutil.which(name)
+    if exe:
+        return exe
+    for d in extra_dirs:
+        path = os.path.join(d, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _can_mount() -> bool:
+    return os.geteuid() == 0 and find_tool("mount") is not None
+
+
 def _try_mount(fs_image: str, workdir: str) -> Optional[Unpacked]:
-    if os.geteuid() != 0 or shutil.which("mount") is None:
+    if not _can_mount():
         return None
     mnt = tempfile.mkdtemp(prefix="mnt-", dir=workdir)
     r = subprocess.run(["mount", "-o", "loop,ro", "-t", "btrfs", fs_image, mnt],
@@ -147,13 +174,9 @@ def _try_mount(fs_image: str, workdir: str) -> Optional[Unpacked]:
 
 
 def _restore(fs_image: str, workdir: str, keep: bool) -> Unpacked:
-    exe = shutil.which("btrfs")
+    exe = find_tool("btrfs")
     if exe is None:
-        raise ImageError(
-            "the 'btrfs' program (btrfs-progs) is needed to unpack the filesystem "
-            "without mounting it; install btrfs-progs, or run as root so the "
-            "image can be loop-mounted"
-        )
+        raise ImageError(BTRFS_MISSING)
     out = tempfile.mkdtemp(prefix="rootfs-", dir=workdir)
     log("unpacking the filesystem with 'btrfs restore' (this takes a while)...")
     # -x xattrs, -m owner/mode/times, -S symlinks, -i keep going past errors.
@@ -282,6 +305,10 @@ def build_bundle(input_path: str, out_path: str, partition: str = "rootfs-A",
                  sha256: bool = False, expect_sha256: Optional[str] = None,
                  progress: bool = True) -> BundleManifest:
     trim = DEFAULT_TRIM if trim is None else trim
+    # Say so now, not after the long extraction.
+    if method == "restore" or (method == "auto" and not _can_mount()):
+        if find_tool("btrfs") is None:
+            raise ImageError(BTRFS_MISSING)
     workdir = workdir or os.path.dirname(os.path.abspath(out_path))
     os.makedirs(workdir, exist_ok=True)
     work = tempfile.mkdtemp(prefix="s2q-work-", dir=workdir)

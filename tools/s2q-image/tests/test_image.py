@@ -248,6 +248,32 @@ class GpuInspectionTests(TmpDirCase):
         self.assertEqual(gpu, {"vulkan_icds": [], "turnip": False, "turnip_kgsl": False, "zink": False})
 
 
+class ToolLookupTests(TmpDirCase):
+    def test_finds_tools_outside_path(self):
+        # openSUSE keeps btrfs in /usr/sbin, which normal users don't have on PATH.
+        from s2q_image.bundle import find_tool
+        sbin = os.path.join(self.tmp, "sbin")
+        os.mkdir(sbin)
+        tool = os.path.join(sbin, "s2q-no-such-tool")
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\n")
+        self.assertIsNone(find_tool("s2q-no-such-tool", extra_dirs=(sbin,)))  # not executable
+        os.chmod(tool, 0o755)
+        self.assertEqual(find_tool("s2q-no-such-tool", extra_dirs=(sbin,)), tool)
+        self.assertIsNone(find_tool("s2q-no-such-tool", extra_dirs=()))
+
+    def test_missing_btrfs_fails_before_extracting(self):
+        from unittest import mock
+        from s2q_image import bundle
+        with mock.patch.object(bundle, "find_tool", return_value=None), \
+                mock.patch.object(bundle, "extract_partition") as extract:
+            with self.assertRaises(ImageError) as cm:
+                build_bundle(os.path.join(self.tmp, "frame.img"),
+                             os.path.join(self.tmp, "out.tar.gz"), method="restore")
+            extract.assert_not_called()
+        self.assertIn("btrfsprogs", str(cm.exception))
+
+
 class WriteBundleTests(TmpDirCase):
     def test_trim_and_normalize(self):
         root = self.path("root")

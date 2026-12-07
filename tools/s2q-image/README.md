@@ -13,7 +13,8 @@ from Valve yourself and run this tool on your own copy.
 - Linux, plus **one** of:
   - root, so the btrfs partition can be loop-mounted (fastest, keeps file ownership), or
   - `btrfs-progs`: `btrfs restore` unpacks the filesystem without root or mounting
-    (Debian/Ubuntu: `sudo apt install btrfs-progs`)
+    (Debian/Ubuntu: `sudo apt install btrfs-progs`; openSUSE: `sudo zypper install btrfsprogs`).
+    The tool also finds it in `/usr/sbin`, which isn't on a normal user's PATH everywhere
 - About 15 GB of free space for temporary files (`--workdir` moves them)
 - `zstd`, only if your image is `.zst`
 
