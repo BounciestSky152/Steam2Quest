@@ -118,6 +118,16 @@ class CoreTest {
     }
 
     @Test
+    fun acceptsBundlesForTheDevicesArchitecture() {
+        // The x86-64 emulator used in tests takes an x86-64 bundle.
+        val x86 = TarWriter().file("manifest.json", manifestJson(arch = "x86_64")).file("rootfs/a", "a").bytes()
+        RuntimeInstaller(layout, deviceArch = "x86_64").install({ ByteArrayInputStream(gzip(x86)) }, { Long.MAX_VALUE })
+        assertTrue(Files.isRegularFile(layout.rootfs.resolve("a")))
+        assertEquals("aarch64", BundleManifest.archForAbi("arm64-v8a"))
+        assertEquals("x86_64", BundleManifest.archForAbi("x86_64"))
+    }
+
+    @Test
     fun refusesWrongBundles() {
         val installer = RuntimeInstaller(layout)
         val x86 = TarWriter().file("manifest.json", manifestJson(arch = "x86_64")).file("rootfs/a", "a").bytes()

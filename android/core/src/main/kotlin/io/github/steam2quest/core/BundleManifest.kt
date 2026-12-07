@@ -19,14 +19,18 @@ data class BundleManifest(
     val versionId: String? get() = osRelease["VERSION_ID"]
     val buildId: String? get() = osRelease["BUILD_ID"]
 
-    /** Reasons this bundle cannot be installed; empty if it can. */
-    fun problems(): List<String> {
+    /**
+     * Reasons this bundle cannot be installed on a device whose CPU runs
+     * [deviceArch] Linux binaries; empty if it can. The Quest is aarch64; the
+     * x86-64 emulator used in tests takes an x86-64 test bundle.
+     */
+    fun problems(deviceArch: String = "aarch64"): List<String> {
         val out = mutableListOf<String>()
         if (format != FORMAT) out += "not a Steam2Quest runtime bundle (format \"$format\")"
         if (formatVersion != FORMAT_VERSION) {
             out += "bundle format version $formatVersion is not supported (this app reads $FORMAT_VERSION)"
         }
-        if (arch != "aarch64") out += "the bundle's userland is $arch, not aarch64"
+        if (arch != deviceArch) out += "the bundle's userland is $arch, not $deviceArch"
         if (osRelease["ID"] != null && osRelease["ID"] != "steamos") {
             out += "the bundle is ${osRelease["ID"]}, not SteamOS"
         }
@@ -36,6 +40,15 @@ data class BundleManifest(
     companion object {
         const val FORMAT = "steam2quest-runtime"
         const val FORMAT_VERSION = 1
+
+        /** The Linux architecture name for an Android ABI ("arm64-v8a" -> "aarch64"). */
+        fun archForAbi(abi: String): String = when (abi) {
+            "arm64-v8a" -> "aarch64"
+            "x86_64" -> "x86_64"
+            "armeabi-v7a" -> "arm"
+            "x86" -> "i386"
+            else -> abi
+        }
 
         fun parse(json: String): BundleManifest {
             val o = JSONObject(json)

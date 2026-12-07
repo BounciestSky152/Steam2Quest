@@ -127,7 +127,7 @@ jobs:
             libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxrandr-dev libxshmfence-dev \
             libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev \
             libxcb-sync-dev libxcb-xfixes0-dev libwayland-dev wayland-protocols libwayland-bin \
-            vulkan-tools
+            glslang-tools vulkan-tools
           pip3 install --user --break-system-packages 'meson>=1.4,<2'
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -176,6 +176,17 @@ jobs:
           cmake -S bridge -B build/bridge -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_STATIC_TOOLS=ON
           cmake --build build/bridge
           android/proot/make-test-rootfs.sh build/test-rootfs build/bridge/s2q-bridge-probe
+
+      # Maven Central sometimes rate-limits (HTTP 429): fetch dependencies with
+      # retries first, so a test step only fails for a real reason.
+      - name: Fetch Gradle dependencies
+        working-directory: android
+        run: |
+          for i in 1 2 3 4; do
+            ./gradlew --no-daemon -Ps2q.coreOnly :core:testClasses && exit 0
+            echo "attempt $i failed; retrying"; sleep $((i * 30))
+          done
+          exit 1
 
       - name: Run the app's launch path under PRoot
         working-directory: android
@@ -247,6 +258,15 @@ jobs:
         with:
           name: turnip-linuxarm64
           path: android/app/src/main/assets/guest/mesa
+
+      - name: Fetch Gradle dependencies
+        working-directory: android
+        run: |
+          for i in 1 2 3 4; do
+            ./gradlew --no-daemon :core:testClasses :app:dependencies >/dev/null && exit 0
+            echo "attempt $i failed; retrying"; sleep $((i * 30))
+          done
+          exit 1
 
       - name: Core tests
         working-directory: android

@@ -21,6 +21,8 @@ class InstallCancelled : IOException("installation cancelled")
 class RuntimeInstaller(
     private val layout: RuntimeLayout,
     private val log: (String) -> Unit = {},
+    /** The device's Linux architecture (see [BundleManifest.archForAbi]). */
+    private val deviceArch: String = "aarch64",
 ) {
     /** Reads just the manifest (the bundle's first member). */
     fun readManifest(open: () -> InputStream): BundleManifest {
@@ -69,7 +71,7 @@ class RuntimeInstaller(
                     onPreamble = { name, data ->
                         if (name == "manifest.json" && manifest == null) {
                             val m = BundleManifest.parse(String(data))
-                            val problems = m.problems()
+                            val problems = m.problems(deviceArch)
                             if (problems.isNotEmpty()) throw InstallException(problems.joinToString("; "))
                             // Need the tree plus some headroom for Steam's own files.
                             val need = m.rootfsBytes + HEADROOM_BYTES

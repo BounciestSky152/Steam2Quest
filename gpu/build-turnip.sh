@@ -11,14 +11,14 @@
 #
 #   gpu/build-turnip.sh OUTDIR     # OUTDIR gets lib/ and share/ for the overlay
 #
-# Needs: meson >= 1.4, ninja, a C/C++ compiler, python3 with mako and yaml,
+# Needs: meson >= 1.4, ninja, a C/C++ compiler, glslangValidator, python3 with mako and yaml,
 # bison, flex, pkg-config, and the X11/Wayland/libdrm development packages.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 MESA_VERSION=25.2.8
-MESA_SHA256=""   # pinned after the first verified download
+MESA_SHA256=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
 MESA_URL="https://archive.mesa3d.org/mesa-$MESA_VERSION.tar.xz"
 PREFIX=/opt/steam2quest/mesa   # where the overlay puts it in the guest
 
@@ -37,14 +37,14 @@ echo "sha256 $sum"
 if [ -n "$MESA_SHA256" ]; then
     [ "$sum" = "$MESA_SHA256" ] || { echo "checksum mismatch (expected $MESA_SHA256)" >&2; exit 1; }
 else
-    echo "warning: MESA_SHA256 is not pinned yet" >&2
+    echo "warning: MESA_SHA256 is not set; not verifying the download" >&2
 fi
 tar -xJf "$work/mesa.tar.xz" -C "$work"
 src="$work/mesa-$MESA_VERSION"
 
 echo "== configure"
 meson setup "$work/build" "$src" \
-    --prefix="$PREFIX" --libdir=lib \
+    --prefix="$PREFIX" --libdir=lib --wrap-mode=nodownload \
     -Dbuildtype=release -Db_ndebug=true -Dstrip=true \
     -Dplatforms=x11,wayland \
     -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm,kgsl \

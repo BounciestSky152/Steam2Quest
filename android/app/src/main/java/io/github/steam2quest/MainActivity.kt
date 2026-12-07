@@ -198,10 +198,14 @@ class MainActivity : Activity() {
         status.text = getString(R.string.status_installing)
 
         Thread({
-            val installer = RuntimeInstaller(layout) { line ->
-                Log.i(S2q.TAG, line)
-                ui.post { status.text = line }
-            }
+            val installer = RuntimeInstaller(
+                layout,
+                log = { line ->
+                    Log.i(S2q.TAG, line)
+                    ui.post { status.text = line }
+                },
+                deviceArch = S2q.deviceArch,
+            )
             val result = try {
                 val m = installer.install(
                     open = { contentResolver.openInputStream(uri) ?: throw java.io.IOException("cannot open $uri") },
