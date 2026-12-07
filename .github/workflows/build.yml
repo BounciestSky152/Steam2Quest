@@ -210,6 +210,9 @@ jobs:
     name: Quest app
     runs-on: ubuntu-24.04
     needs: [native, turnip]
+    # Turnip is optional at run time (the session falls back to the guest's
+    # drivers), so a failed Mesa build doesn't block the APK and emulator test.
+    if: ${{ !cancelled() && needs.native.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -239,6 +242,7 @@ jobs:
           name: capture-layer-linuxarm64
           path: android/app/src/main/assets/guest/layer
       - name: Fetch Turnip
+        if: needs.turnip.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: turnip-linuxarm64
@@ -262,7 +266,7 @@ jobs:
                    assets/guest/driver/steam2quest/bin/linuxarm64/driver_steam2quest.so \
                    assets/guest/bin/s2q-bridge-probe assets/guest/session/s2q-session \
                    assets/guest/layer/libVkLayer_s2q_capture.so assets/guest/layer/VkLayer_s2q_capture.json \
-                   assets/guest/mesa/lib/libvulkan_freedreno.so; do
+                   ${{ needs.turnip.result == 'success' && 'assets/guest/mesa/lib/libvulkan_freedreno.so' || '' }}; do
             unzip -l "$apk" | grep -q " $f\$" || { echo "missing from the APK: $f"; exit 1; }
           done
 
@@ -285,6 +289,7 @@ jobs:
     name: App end-to-end (Android emulator)
     runs-on: ubuntu-24.04
     needs: [android, proot-linux]
+    if: ${{ !cancelled() && needs.android.result == 'success' && needs.proot-linux.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
