@@ -1,0 +1,21 @@
+{
+  "driver_steam2quest": {
+    "enable": true,
+    "socketPath": "",
+    "controllerType": "oculus_touch",
+    "renderModelLeft": "oculus_quest2_controller_left",
+    "renderModelRight": "oculus_quest2_controller_right",
+    "leftOffsetPositionX": 0.0,
+    "leftOffsetPositionY": 0.0,
+    "leftOffsetPositionZ": 0.0,
+    "leftOffsetRotationX": 0.0,
+    "leftOffsetRotationY": 0.0,
+    "leftOffsetRotationZ": 0.0,
+    "rightOffsetPositionX": 0.0,
+    "rightOffsetPositionY": 0.0,
+    "rightOffsetPositionZ": 0.0,
+    "rightOffsetRotationX": 0.0,
+    "rightOffsetRotationY": 0.0,
+    "rightOffsetRotationZ": 0.0
+  }
+}

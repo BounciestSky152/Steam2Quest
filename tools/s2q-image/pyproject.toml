@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "s2q-image"
+dynamic = ["version"]
+description = "Turn a Steam Frame recovery image into a Steam2Quest runtime bundle"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+s2q-image = "s2q_image.cli:main"
+
+[tool.setuptools]
+packages = ["s2q_image"]
+
+[tool.setuptools.dynamic]
+version = { attr = "s2q_image.__version__" }

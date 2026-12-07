@@ -1,0 +1,31 @@
+# Steam2Quest bridge: shared by the Quest app (host) and the SteamVR driver (guest).
+cmake_minimum_required(VERSION 3.16)
+project(s2q_bridge LANGUAGES C CXX)
+
+add_library(s2q_bridge STATIC
+  src/socket_util.cpp
+  src/bridge_client.cpp
+  src/bridge_server.cpp)
+target_include_directories(s2q_bridge PUBLIC include)
+target_compile_features(s2q_bridge PUBLIC cxx_std_17)
+set_target_properties(s2q_bridge PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(NOT MSVC)
+  target_compile_options(s2q_bridge PRIVATE -Wall -Wextra)
+endif()
+find_package(Threads REQUIRED)
+target_link_libraries(s2q_bridge PUBLIC Threads::Threads)
+
+option(S2Q_BRIDGE_TOOLS "Build the bridge test and simulator" ON)
+if(S2Q_BRIDGE_TOOLS AND NOT ANDROID)
+  add_executable(s2q-bridge-sim tools/s2q_bridge_sim.cpp)
+  target_link_libraries(s2q-bridge-sim PRIVATE s2q_bridge m)
+
+  # The protocol header must also compile as plain C (static asserts included).
+  add_library(s2q_bridge_c_check OBJECT tests/c_check.c)
+  target_include_directories(s2q_bridge_c_check PRIVATE include)
+
+  add_executable(test_bridge tests/test_bridge.cpp)
+  target_link_libraries(test_bridge PRIVATE s2q_bridge)
+  enable_testing()
+  add_test(NAME bridge COMMAND test_bridge)
+endif()
