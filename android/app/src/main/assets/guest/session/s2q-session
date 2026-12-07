@@ -246,9 +246,32 @@ fi
 # The Frame's steam.service runs `select_steam.sh RUNSTEAM.sh`, which finds
 # the Steam client in a devkit deployment or ~/.local/share/Steam.
 SELECT_STEAM=/usr/share/deckard/select_steam.sh
-STEAM_DIR=""
-if [ -x "$SELECT_STEAM" ]; then
-    STEAM_DIR=$("$SELECT_STEAM" --print 2>/dev/null) || STEAM_DIR=""
+STEAM_ROOT="$HOME/.local/share/Steam"
+STEAM_TARBALL=/usr/lib/steam/steam.tar.zst
+
+find_steam() {
+    [ -x "$SELECT_STEAM" ] && "$SELECT_STEAM" --print 2>/dev/null
+}
+
+# The Frame's steam-health-check installs the OS's Steam client: it unpacks
+# steam.tar.zst into ~/.local/share/Steam and marks it with .install-complete.
+# Do the same, once, when there's no Steam yet. (The health check itself stays
+# neutralized: its repair deletes the Steam directory first.)
+install_steam() {
+    log "Steam: unpacking $STEAM_TARBALL into $STEAM_ROOT (first start only; this takes a while)"
+    mkdir -p "$STEAM_ROOT"
+    if tar xf "$STEAM_TARBALL" -C "$STEAM_ROOT"; then
+        touch "$STEAM_ROOT/.install-complete"
+        log "Steam: unpacked ($(du -sh "$STEAM_ROOT" 2>/dev/null | cut -f1))"
+    else
+        log "Steam: unpacking failed; it will be tried again at the next start"
+        return 1
+    fi
+}
+
+STEAM_DIR=$(find_steam) || STEAM_DIR=""
+if [ -z "$STEAM_DIR" ] && [ -f "$STEAM_TARBALL" ] && [ ! -e "$STEAM_ROOT/.install-complete" ]; then
+    install_steam && { STEAM_DIR=$(find_steam) || STEAM_DIR=""; }
 fi
 if [ -n "$STEAM_DIR" ]; then
     log "Steam: $STEAM_DIR"
@@ -349,7 +372,13 @@ fi
 if [ -n "${S2Q_SESSION_CMD:-}" ]; then
     session=(bash -c "$S2Q_SESSION_CMD")
 elif [ -n "$STEAM_DIR" ] && command -v gamescope >/dev/null; then
-    session=(gamescope --backend openvr -- "$SELECT_STEAM" RUNSTEAM.sh)
+    if [ -f "$STEAM_DIR/RUNSTEAM.sh" ]; then
+        session=(gamescope --backend openvr -- "$SELECT_STEAM" RUNSTEAM.sh)
+    else
+        # The image also ships RUNSTEAM.sh in /usr/share/deckard: run it from
+        # the Steam directory, as select_steam.sh would run its own copy.
+        session=(gamescope --backend openvr -- bash -c 'cd "$1" && exec /usr/share/deckard/RUNSTEAM.sh' _ "$STEAM_DIR")
+    fi
 elif command -v gamescope >/dev/null && command -v steam >/dev/null; then
     session=(gamescope --backend openvr -- steam -steamos3 -steampal -steamdeck -gamepadui)
 elif command -v steam >/dev/null; then

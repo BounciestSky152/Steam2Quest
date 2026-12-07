@@ -26,7 +26,7 @@ SteamVR in `/opt/steamvr`, and gamescope running as an OpenVR backend.
 | Frame panels driven by `vrcompositor` in direct mode | No display for the guest. `vrcompositor`'s output is captured by a Vulkan layer and shown in the app's OpenXR projection layer (see [Frames](#frames)) |
 | Frame tracking driver | `driver_steam2quest`: head pose from OpenXR's `VIEW` space in `STAGE` space, forwarded over the [bridge](#the-bridge) |
 | Frame controllers | Touch controllers, reported as `controller_type` `oculus_touch` so the Touch bindings games already ship apply |
-| `steamvr-health-check`, `steam-health-check --repair-now` (in `/usr/share/deckard` on the 0.3.0 image) | **Disabled.** After three failed SteamVR starts these delete `~/.local/share/Steam`. They are bind-mounted over with a no-op (`ProotCommand.NEUTRALIZED`). `steam-health-check` is also what unpacks the OS's Steam client (`/usr/lib/steam/steam.tar.zst`) into `~/.local/share/Steam` |
+| `steamvr-health-check`, `steam-health-check --repair-now` (in `/usr/share/deckard` on the 0.3.0 image) | **Disabled.** After three failed SteamVR starts these delete `~/.local/share/Steam`. They are bind-mounted over with a no-op (`ProotCommand.NEUTRALIZED`). `steam-health-check` is also what unpacks the OS's Steam client (`/usr/lib/steam/steam.tar.zst`) into `~/.local/share/Steam`; `s2q-session` does that part itself, once, when there is no Steam yet |
 | Lepton (Android 11 in a podman container) | Not needed: the Quest already runs Android apps |
 | NetworkManager, systemd-resolved | Android owns the network. The app writes `/etc/resolv.conf` from Android's DNS servers before each start |
 | PipeWire to the Frame's speakers | Not done yet ([roadmap](ROADMAP.md)) |
