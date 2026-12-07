@@ -15,6 +15,8 @@ from Valve yourself and run this tool on your own copy.
   - `btrfs-progs`: `btrfs restore` unpacks the filesystem without root or mounting
     (Debian/Ubuntu: `sudo apt install btrfs-progs`; openSUSE: `sudo zypper install btrfsprogs`).
     The tool also finds it in `/usr/sbin`, which isn't on a normal user's PATH everywhere
+  Some images (the Frame's, for one) have compressed files that `btrfs restore`
+  can't unpack. The tool notices and stops; run it with sudo instead.
 - About 15 GB of free space for temporary files (`--workdir` moves them)
 - `zstd`, only if your image is `.zst`
 

@@ -107,10 +107,12 @@ def probe_image(image: str, probe_root: bool = True, name: str = "rootfs-A"):
 class Unpacked:
     """An unpacked filesystem tree; ``close()`` undoes the unpack."""
 
-    def __init__(self, root: str, method: str, cleanup):
+    def __init__(self, root: str, method: str, cleanup, data_errors: int = 0):
         self.root = root
         self.method = method
         self._cleanup = cleanup
+        # Files whose contents could not be unpacked (btrfs restore only).
+        self.data_errors = data_errors
 
     def close(self) -> None:
         if self._cleanup:
@@ -173,6 +175,26 @@ def _try_mount(fs_image: str, workdir: str) -> Optional[Unpacked]:
     return Unpacked(mnt, "mount", cleanup)
 
 
+# What 'btrfs restore' says when it can't set an owner or an extended attribute.
+# Without root it can't set either, and btrfs.* properties only exist on btrfs:
+# none of that loses file contents.
+_RESTORE_HARMLESS = ("failed to change owner", "setting extended attribute")
+
+
+def classify_restore_errors(lines: List[str]):
+    """Splits btrfs restore's error output into (content errors, number of
+    harmless owner/attribute errors, number of files it failed to copy)."""
+    content, harmless, files = [], 0, 0
+    for line in lines:
+        if any(h in line for h in _RESTORE_HARMLESS):
+            harmless += 1
+            continue
+        content.append(line)
+        if "copying data for" in line:
+            files += 1
+    return content, harmless, files or len(content)
+
+
 def _restore(fs_image: str, workdir: str, keep: bool) -> Unpacked:
     exe = find_tool("btrfs")
     if exe is None:
@@ -180,21 +202,26 @@ def _restore(fs_image: str, workdir: str, keep: bool) -> Unpacked:
     out = tempfile.mkdtemp(prefix="rootfs-", dir=workdir)
     log("unpacking the filesystem with 'btrfs restore' (this takes a while)...")
     # -x xattrs, -m owner/mode/times, -S symlinks, -i keep going past errors.
+    # It asks before going on with a file that has very many extents: answer yes.
     r = subprocess.run([exe, "restore", "-x", "-m", "-S", "-i", fs_image, out],
-                       capture_output=True, text=True)
-    errors = [l for l in r.stderr.splitlines() if l.strip()]
+                       input="y\n" * 100000, capture_output=True, text=True)
+    content, harmless, failed = classify_restore_errors(
+        [l for l in r.stderr.splitlines() if l.strip()])
     if r.returncode != 0:
         log(f"warning: btrfs restore exited with status {r.returncode}")
-    for line in errors[:20]:
+    if harmless:
+        log(f"btrfs restore could not set {harmless} owners or attributes "
+            "(expected without root; the bundle doesn't need them)")
+    for line in content[:20]:
         log(f"  btrfs: {line}")
-    if len(errors) > 20:
-        log(f"  ... and {len(errors) - 20} more lines")
+    if len(content) > 20:
+        log(f"  ... and {len(content) - 20} more lines")
 
     def cleanup():
         if not keep:
             shutil.rmtree(out, ignore_errors=True)
 
-    return Unpacked(out, "restore", cleanup)
+    return Unpacked(out, "restore", cleanup, data_errors=failed)
 
 
 def unpack(fs_image: str, workdir: str, method: str = "auto",
@@ -294,6 +321,16 @@ def read_bundle_manifest(path: str) -> dict:
         return json.load(f)
 
 
+def _give_to_sudo_user(path: str) -> None:
+    """Under sudo, hands the output to the user who ran sudo."""
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if os.geteuid() == 0 and uid and gid:
+        try:
+            os.chown(path, int(uid), int(gid))
+        except (OSError, ValueError):
+            pass
+
+
 # ---------------------------------------------------------------------------
 # The whole pipeline
 # ---------------------------------------------------------------------------
@@ -349,6 +386,14 @@ def build_bundle(input_path: str, out_path: str, partition: str = "rootfs-A",
 
         with unpack(fs_image, work, method, keep=keep_work) as tree:
             manifest.unpack_method = tree.method
+            if tree.data_errors:
+                msg = (f"'btrfs restore' could not unpack {tree.data_errors} files: it fails on "
+                       "some of this image's compressed data, so the bundle would be broken. "
+                       "Run the same command with sudo instead. As root the tool loop-mounts "
+                       "the image and your kernel reads it, as the Frame does")
+                if not force:
+                    raise ImageError(msg)
+                log(f"warning: {msg}")
             manifest.os_release = read_os_release(tree.root)
             manifest.arch = detect_arch(tree.root) or "unknown"
             manifest.description = describe(manifest.os_release)
@@ -383,6 +428,7 @@ def build_bundle(input_path: str, out_path: str, partition: str = "rootfs-A",
 
             normalize = tree.method == "restore" and os.geteuid() != 0
             write_bundle(tree.root, out_path, manifest, trim, normalize, compress)
+            _give_to_sudo_user(out_path)
     finally:
         if not keep_work:
             shutil.rmtree(work, ignore_errors=True)

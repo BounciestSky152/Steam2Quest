@@ -274,6 +274,50 @@ class ToolLookupTests(TmpDirCase):
         self.assertIn("btrfsprogs", str(cm.exception))
 
 
+class RestoreErrorTests(TmpDirCase):
+    # As printed by btrfs restore on the real Frame image, without root.
+    LINES = [
+        "ERROR: zstd frame incomplete",
+        "ERROR: copying data for /w/rootfs//Makefile failed",
+        "ERROR: failed to change owner of '/w/rootfs//bin': Operation not permitted",
+        "ERROR: setting extended attribute btrfs.compression on file /w/rootfs//boot/Image: "
+        "Operation not supported",
+        "ERROR: zstd frame incomplete",
+        "ERROR: copying data for /w/rootfs//usr/lib/os-release failed",
+    ]
+
+    def test_owner_and_attribute_errors_are_harmless(self):
+        from s2q_image.bundle import classify_restore_errors
+        content, harmless, failed = classify_restore_errors(self.LINES)
+        self.assertEqual(harmless, 2)
+        self.assertEqual(failed, 2)
+        self.assertEqual(len(content), 4)
+        self.assertEqual(classify_restore_errors(self.LINES[2:4]), ([], 2, 0))
+
+    def test_unreadable_files_stop_the_bundle_and_suggest_sudo(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from s2q_image import bundle
+        root = self.path("root")
+        helpers.make_fake_rootfs(root)
+        fs = SimpleNamespace(label="rootfs-A", fsid="x")
+        fs_image = self.write("rootfs-A.img", b"")
+        out = self.path("out.tar.gz")
+        tree = bundle.Unpacked(root, "restore", None, data_errors=2)
+        with mock.patch.object(bundle, "is_partition_image", return_value=True), \
+                mock.patch.object(bundle.btrfs, "probe_file", return_value=fs), \
+                mock.patch.object(bundle, "find_tool", return_value="/usr/sbin/btrfs"), \
+                mock.patch.object(bundle, "unpack", return_value=tree):
+            with self.assertRaises(ImageError) as cm:
+                build_bundle(fs_image, out, method="restore")
+            self.assertIn("sudo", str(cm.exception))
+            self.assertFalse(os.path.exists(out))
+            tree = bundle.Unpacked(root, "restore", None, data_errors=2)
+            with mock.patch.object(bundle, "unpack", return_value=tree):
+                build_bundle(fs_image, out, method="restore", force=True)
+            self.assertTrue(os.path.exists(out))
+
+
 class WriteBundleTests(TmpDirCase):
     def test_trim_and_normalize(self):
         root = self.path("root")
