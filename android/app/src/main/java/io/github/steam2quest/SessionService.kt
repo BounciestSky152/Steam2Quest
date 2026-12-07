@@ -34,12 +34,15 @@ class SessionService : Service() {
             s.onExit = { code ->
                 Log.i(S2q.TAG, "session ended ($code); stopping service")
                 lastExitCode = code
+                running = false
                 stopSelf()
             }
             try {
                 s.start()
                 session = s
                 lastError = null
+                lastExitCode = null
+                running = true
                 acquireWakeLock()
             } catch (e: Exception) {
                 Log.e(S2q.TAG, "could not start the guest session", e)
@@ -58,6 +61,7 @@ class SessionService : Service() {
     private fun stopSession() {
         session?.stop()
         session = null
+        running = false
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
     }
@@ -95,6 +99,9 @@ class SessionService : Service() {
 
         @Volatile var lastError: String? = null
         @Volatile var lastExitCode: Int? = null
+
+        /** Whether the guest session runs (read by the immersive view's status panel). */
+        @Volatile var running: Boolean = false
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, SessionService::class.java))

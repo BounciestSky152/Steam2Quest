@@ -285,4 +285,30 @@ class CoreTest {
         assertNull(BundleManifest.parse("{}").variantId)
         assertEquals(3, BundleManifest.parse("{}").problems().size)
     }
+
+    @Test
+    fun logTailRows() {
+        val text = "first\nsecond line that wraps\n\nthird\n"
+        assertEquals(listOf("first", "second lin", "e that wra", "ps", "", "third"), LogTail.rows(text, 10, 99))
+        // Only the newest rows, wrapped parts counted as rows.
+        assertEquals(listOf("ps", "", "third"), LogTail.rows(text, 10, 3))
+        assertEquals(emptyList(), LogTail.rows("", 10, 3))
+        // A progress line shows its last redraw; escapes and control characters go.
+        assertEquals("100%", LogTail.clean("10%\r50%\r100%"))
+        assertEquals("red ok", LogTail.clean("\u001B[31mred\u001B[0m ok  "))
+        assertEquals("a    b?c", LogTail.clean("a\tb\u0007c"))
+    }
+
+    @Test
+    fun logTailReadsWholeLinesFromTheEnd() {
+        val log = tmp.resolve("session.log")
+        assertEquals("", LogTail.read(log))  // no file yet
+        Files.write(log, "one\ntwo\nthree\n".toByteArray())
+        assertEquals("one\ntwo\nthree\n", LogTail.read(log))
+        // Starting mid-file drops the partial line it starts in.
+        assertEquals("three\n", LogTail.read(log, maxBytes = 8))
+        // Bytes that are not UTF-8 do not stop it.
+        Files.write(log, byteArrayOf('a'.code.toByte(), 0xff.toByte(), '\n'.code.toByte()))
+        assertEquals("a�\n", LogTail.read(log))
+    }
 }

@@ -2,17 +2,113 @@
 package io.github.steam2quest
 
 import android.app.NativeActivity
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.os.Bundle
+import android.util.Log
+import io.github.steam2quest.core.LogTail
+import java.nio.ByteBuffer
 
 /**
  * The immersive view. Its native code (libs2q_xr.so, see src/main/cpp)
- * drives the OpenXR session and hosts the bridge; this class only makes sure
- * the guest session is running alongside it.
+ * drives the OpenXR session and hosts the bridge; this class makes sure the
+ * guest session is running alongside it, and draws the status panel.
  */
 class ImmersiveActivity : NativeActivity() {
+    private var panel: Bitmap? = null
+    private val background = Color.rgb(0x12, 0x15, 0x1c)
+    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 36f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0xa8, 0xb2, 0xc4)
+        textSize = 24f
+    }
+    private val rulePaint = Paint().apply { color = Color.rgb(0x2c, 0x33, 0x40) }
+    private val logPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0xd8, 0xde, 0xe9)
+        textSize = 21f
+        typeface = Typeface.MONOSPACE
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SessionService.start(this)
+    }
+
+    /**
+     * Draws the panel the immersive view shows until SteamVR's first frame:
+     * the session's state and the newest lines of its log. The native code
+     * calls this on its render thread about once a second, with room for
+     * [width] x [height] RGBA pixels, bottom row first, as GL takes them.
+     * The release build is not minified, so nothing strips this method.
+     */
+    @Suppress("unused") // called from libs2q_xr.so
+    fun drawStatus(width: Int, height: Int, out: ByteBuffer) {
+        try {
+            val bmp = panel?.takeIf { it.width == width && it.height == height }
+                ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { panel = it }
+            val c = Canvas(bmp)
+            c.drawColor(background)
+            c.save()
+            c.scale(1f, -1f, 0f, height / 2f) // GL's rows run bottom to top
+            val margin = 40f
+            val right = width - margin
+            var y = margin - titlePaint.ascent()
+            c.drawText(getString(R.string.panel_title), margin, y, titlePaint)
+            y += titlePaint.descent() + 10f
+            for (line in wrap(note(), notePaint, right - margin)) {
+                y -= notePaint.ascent()
+                c.drawText(line, margin, y, notePaint)
+                y += notePaint.descent()
+            }
+            y += 18f
+            c.drawRect(margin, y, right, y + 2f, rulePaint)
+            y += 18f
+            val lineHeight = logPaint.fontSpacing
+            val cols = ((right - margin) / logPaint.measureText("M")).toInt().coerceAtLeast(20)
+            val rows = ((height - margin - y) / lineHeight).toInt().coerceAtLeast(1)
+            val log = LogTail.read(S2q.layout(this).sessionLog)
+            for (line in LogTail.rows(log, cols, rows)) {
+                c.drawText(line, margin, y - logPaint.ascent(), logPaint)
+                y += lineHeight
+            }
+            c.restore()
+            out.rewind()
+            bmp.copyPixelsToBuffer(out)
+        } catch (e: Exception) {
+            Log.w(S2q.TAG, "status panel: $e")
+        }
+    }
+
+    private fun note(): String {
+        SessionService.lastError?.let { return getString(R.string.panel_error, it) }
+        if (!SessionService.running) {
+            SessionService.lastExitCode?.let { return getString(R.string.panel_ended, it) }
+        }
+        return getString(R.string.panel_starting)
+    }
+
+    /** Breaks [text] into lines no wider than [width] at word boundaries. */
+    private fun wrap(text: String, paint: Paint, width: Float): List<String> {
+        val lines = mutableListOf<String>()
+        var line = ""
+        for (word in text.split(' ')) {
+            val candidate = if (line.isEmpty()) word else "$line $word"
+            if (line.isNotEmpty() && paint.measureText(candidate) > width) {
+                lines += line
+                line = word
+            } else {
+                line = candidate
+            }
+        }
+        if (line.isNotEmpty()) lines += line
+        return lines
     }
 
     companion object {

@@ -39,6 +39,7 @@ app process (uid u0_aXX)
 ├─ MainActivity               2D panel: install, start/stop, session log
 ├─ ImmersiveActivity          NativeActivity → libs2q_xr.so
 │   ├─ OpenXR session         GLES, STAGE space, 90 Hz when offered
+│   ├─ status panel           session state and log, until SteamVR's first frame
 │   └─ BridgeServer           files/bridge/bridge.sock + memfd region
 └─ SessionService             foreground service, wake lock
     └─ libproot.so            (from nativeLibraryDir)
@@ -218,7 +219,10 @@ double-wide OpenXR swapchain with Y flipped. It submits a projection layer
 whose views are posed at the **frame's** head pose composed with the eye
 offsets, not the current one. The Quest compositor's timewarp then corrects
 for head motion since SteamVR rendered. When no new frame has arrived it
-resubmits the last one. Before the first frame it shows a dark backdrop.
+resubmits the last one. Before the first frame it shows a status panel
+instead: the session's state and the newest lines of its log, which
+`ImmersiveActivity.drawStatus` draws about once a second, on a head-locked
+quad layer 1.5 m ahead.
 
 **Cost.** At the Quest 3's recommended size, about 2 × 1680 × 1760 RGBA, a
 frame is about 23 MB. 90 Hz through a CPU copy and a texture upload is about

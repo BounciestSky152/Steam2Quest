@@ -22,6 +22,12 @@
     <string name="error_not_installed">No runtime is installed.</string>
     <string name="error_no_proot">This build has no PRoot (libproot.so). See docs/BUILDING.md.</string>
 
+    <!-- The panel the immersive view shows until SteamVR's first frame. -->
+    <string name="panel_title">Steam2Quest</string>
+    <string name="panel_starting">Starting SteamVR and Steam. The session log follows; this panel closes when SteamVR sends its first frame.</string>
+    <string name="panel_ended">The session ended (status %1$d). Start it again from the Steam2Quest window.</string>
+    <string name="panel_error">The session could not start: %1$s</string>
+
     <string name="notification_channel">Session</string>
     <string name="notification_title">Steam2Quest is running</string>
     <string name="notification_text">The Steam Frame userland is running in the background.</string>

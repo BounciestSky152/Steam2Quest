@@ -11,6 +11,7 @@ __pycache__/
 
 # Android / Gradle
 .gradle/
+.kotlin/
 local.properties
 android/app/build/
 android/build/

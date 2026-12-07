@@ -50,6 +50,12 @@ namespace {
 constexpr int kLeft = 0, kRight = 1;
 constexpr float kButtonThreshold = 0.7f;
 
+// The status panel, shown until SteamVR's first frame: pixels, and its width
+// and distance in front of the eyes, in metres.
+constexpr int kPanelW = 1280, kPanelH = 800;
+constexpr float kPanelWidthM = 1.2f, kPanelDistanceM = 1.5f;
+constexpr int64_t kPanelRedrawNs = 1000000000LL;
+
 // ---------------------------------------------------------------------------
 // Small pose helpers (OpenXR and the bridge share conventions).
 
@@ -180,7 +186,23 @@ struct App {
     s2q_display display{};
     bool display_located = false;
     uint64_t frames_shown = 0;
+
+    // Status panel: ImmersiveActivity.drawStatus draws it, from this thread.
+    JNIEnv *jni = nullptr;
+    jmethodID draw_status = nullptr;
+    jobject panel_buffer = nullptr;   // global ref: a direct ByteBuffer over panel_pixels
+    std::vector<uint8_t> panel_pixels;
+    XrSwapchain panel_swapchain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageOpenGLESKHR> panel_images;
+    bool panel_ready = false;         // the panel swapchain holds a drawn image
+    int64_t panel_drawn_ns = 0;
 };
+
+int64_t MonotonicNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
 
 // ---------------------------------------------------------------------------
 // Time
@@ -474,6 +496,92 @@ bool CreateSwapchain(App &app) {
     return true;
 }
 
+// The status panel: until SteamVR's first frame, the view shows the session's
+// state and log on a panel in front of the user, not an empty void. Optional:
+// if any of this fails, the view goes on without it.
+bool CreatePanel(App &app) {
+    JavaVM *vm = app.android->activity->vm;
+    if (vm->AttachCurrentThread(&app.jni, nullptr) != JNI_OK || !app.jni) {
+        app.jni = nullptr;
+        LOGW("status panel: could not attach to the JVM");
+        return false;
+    }
+    JNIEnv *env = app.jni;
+    jclass cls = env->GetObjectClass(app.android->activity->clazz);
+    app.draw_status = env->GetMethodID(cls, "drawStatus", "(IILjava/nio/ByteBuffer;)V");
+    env->DeleteLocalRef(cls);
+    if (!app.draw_status || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        app.draw_status = nullptr;
+        LOGW("status panel: no ImmersiveActivity.drawStatus");
+        return false;
+    }
+    app.panel_pixels.assign(static_cast<size_t>(kPanelW) * kPanelH * 4, 0);
+    jobject buffer = env->NewDirectByteBuffer(app.panel_pixels.data(), static_cast<jlong>(app.panel_pixels.size()));
+    if (!buffer || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGW("status panel: no direct buffer");
+        return false;
+    }
+    app.panel_buffer = env->NewGlobalRef(buffer);
+    env->DeleteLocalRef(buffer);
+
+    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    ci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    ci.format = app.swapchain_format;
+    ci.sampleCount = 1;
+    ci.width = kPanelW;
+    ci.height = kPanelH;
+    ci.faceCount = 1;
+    ci.arraySize = 1;
+    ci.mipCount = 1;
+    XrResult r = xrCreateSwapchain(app.session, &ci, &app.panel_swapchain);
+    if (XR_FAILED(r)) {
+        app.panel_swapchain = XR_NULL_HANDLE;
+        LOGW("status panel: xrCreateSwapchain failed: %d", (int)r);
+        return false;
+    }
+    uint32_t n = 0;
+    if (XR_FAILED(xrEnumerateSwapchainImages(app.panel_swapchain, 0, &n, nullptr)) || n == 0) return false;
+    app.panel_images.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+    if (XR_FAILED(xrEnumerateSwapchainImages(app.panel_swapchain, n, &n,
+                                             reinterpret_cast<XrSwapchainImageBaseHeader *>(app.panel_images.data())))) {
+        app.panel_images.clear();
+        return false;
+    }
+    LOGI("status panel ready");
+    return true;
+}
+
+// Redraws the panel (about once a second) and uploads it to its swapchain.
+void UpdatePanel(App &app) {
+    if (!app.draw_status || app.panel_images.empty()) return;
+    const int64_t now = MonotonicNs();
+    if (app.panel_ready && now - app.panel_drawn_ns < kPanelRedrawNs) return;
+    app.panel_drawn_ns = now;
+    JNIEnv *env = app.jni;
+    env->CallVoidMethod(app.android->activity->clazz, app.draw_status, kPanelW, kPanelH, app.panel_buffer);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return;
+    }
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(app.panel_swapchain, &acq, &index))) return;
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = XR_INFINITE_DURATION;
+    if (XR_SUCCEEDED(xrWaitSwapchainImage(app.panel_swapchain, &wait))) {
+        glBindTexture(GL_TEXTURE_2D, app.panel_images[index].image);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kPanelW, kPanelH, GL_RGBA, GL_UNSIGNED_BYTE, app.panel_pixels.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        app.panel_ready = true;
+    }
+    XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(app.panel_swapchain, &rel);
+}
+
 void ChooseRefreshRate(App &app) {
     if (!app.enumerate_refresh_rates || !app.request_refresh_rate) return;
     uint32_t n = 0;
@@ -751,7 +859,8 @@ void RenderFrame(App &app) {
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pviews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                   {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
-    const XrCompositionLayerBaseHeader *layers[1] = {};
+    XrCompositionLayerQuad panel{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader *layers[2] = {};
     uint32_t layer_count = 0;
 
     if (fs.shouldRender) {
@@ -775,7 +884,21 @@ void RenderFrame(App &app) {
         if (located || app.have_image) {
             UpdateSwapchain(app, views);
         }
-        if (app.have_image) {
+        // Until SteamVR's first frame, the status panel in place of the backdrop.
+        if (app.frames_shown == 0) UpdatePanel(app);
+        const bool show_panel = app.frames_shown == 0 && app.panel_ready;
+        if (show_panel) {
+            panel.space = app.view;  // head-locked, so it is always in view
+            panel.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            panel.subImage.swapchain = app.panel_swapchain;
+            panel.subImage.imageRect.offset = {0, 0};
+            panel.subImage.imageRect.extent = {kPanelW, kPanelH};
+            panel.subImage.imageArrayIndex = 0;
+            panel.pose.orientation.w = 1.0f;
+            panel.pose.position = {0.0f, 0.0f, -kPanelDistanceM};
+            panel.size = {kPanelWidthM, kPanelWidthM * kPanelH / kPanelW};
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&panel);
+        } else if (app.have_image) {
             for (int e = 0; e < 2; e++) {
                 pviews[e].pose = app.shown_views[e];
                 pviews[e].fov = app.shown_fov[e];
@@ -788,8 +911,7 @@ void RenderFrame(App &app) {
             layer.space = app.stage;
             layer.viewCount = 2;
             layer.views = pviews;
-            layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
-            layer_count = 1;
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
         }
     }
 
@@ -859,6 +981,7 @@ void Shutdown(App &app) {
     if (app.draw_fbo) glDeleteFramebuffers(1, &app.draw_fbo);
     if (app.read_fbo) glDeleteFramebuffers(1, &app.read_fbo);
     if (app.swapchain) xrDestroySwapchain(app.swapchain);
+    if (app.panel_swapchain) xrDestroySwapchain(app.panel_swapchain);
     for (int h = 0; h < 2; h++) {
         if (app.grip_space[h]) xrDestroySpace(app.grip_space[h]);
         if (app.aim_space[h]) xrDestroySpace(app.aim_space[h]);
@@ -873,6 +996,12 @@ void Shutdown(App &app) {
         if (app.egl_surface != EGL_NO_SURFACE) eglDestroySurface(app.egl_display, app.egl_surface);
         if (app.egl_context != EGL_NO_CONTEXT) eglDestroyContext(app.egl_display, app.egl_context);
         eglTerminate(app.egl_display);
+    }
+    if (app.jni) {
+        // A thread attached to the JVM must detach before it ends.
+        if (app.panel_buffer) app.jni->DeleteGlobalRef(app.panel_buffer);
+        app.android->activity->vm->DetachCurrentThread();
+        app.jni = nullptr;
     }
 }
 
@@ -889,6 +1018,8 @@ void android_main(android_app *android) {
     if (!ok) {
         LOGE("startup failed; closing the immersive view");
         ANativeActivity_finish(android->activity);
+    } else if (!CreatePanel(app)) {
+        LOGW("status panel unavailable; showing a plain backdrop until SteamVR's first frame");
     }
 
     while (!android->destroyRequested) {
