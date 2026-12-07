@@ -172,7 +172,7 @@ fi
 
 if [ -f "$DRIVER_DIR/driver.vrdrivermanifest" ] && command -v python3 >/dev/null; then
     mkdir -p /var/log/steam2quest/steamvr
-    python3 - "$DRIVER_DIR" "$STEAMVR" <<'PY'
+    python3 - "$DRIVER_DIR" "$STEAMVR" <<'REGISTER_PY'
 import json, os, sys
 
 driver, steamvr = sys.argv[1], sys.argv[2]
@@ -223,7 +223,7 @@ for config_dir in dict.fromkeys(config_dirs + [frame_config]):
     print("[s2q-session] forcedDriver=steam2quest in %s" % settings_file)
 print("[s2q-session] registered driver %s" % driver)
 print("[s2q-session] OpenVR runtime: %s" % (paths.get("runtime") or ["(none)"])[0])
-PY
+REGISTER_PY
 else
     log "driver: $DRIVER_DIR missing or no python3; SteamVR will not see the headset"
 fi

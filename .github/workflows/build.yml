@@ -183,7 +183,7 @@ jobs:
       - name: Check the session's OpenVR registration
         run: |
           home=$(mktemp -d)
-          sed -n "/<<'PY'\$/,/^PY\$/p" android/app/src/main/assets/guest/session/s2q-session | sed '1d;$d' > "$home/reg.py"
+          sed -n "/<<'REGISTER_PY'\$/,/^REGISTER_PY\$/p" android/app/src/main/assets/guest/session/s2q-session | sed '1d;$d' > "$home/reg.py"
           HOME="$home" python3 "$home/reg.py" /opt/steam2quest/driver/steam2quest /opt/steamvr
           HOME="$home" python3 - <<'PYEOF'
           import json, os
