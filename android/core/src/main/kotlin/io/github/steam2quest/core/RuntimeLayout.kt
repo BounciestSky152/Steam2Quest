@@ -18,6 +18,7 @@ import java.nio.file.Path
  * | bridge (bridge.sock)      | /run/steam2quest           |
  * | overlay                   | /opt/steam2quest           |
  * | etc/resolv.conf           | /etc/resolv.conf           |
+ * | logs                      | /var/log/steam2quest       |
  */
 class RuntimeLayout(val base: Path, val nativeLibDir: Path, val cacheDir: Path) {
     val runtimeDir: Path = base.resolve("runtime")

@@ -34,7 +34,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install toolchains
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build g++ g++-aarch64-linux-gnu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ g++-aarch64-linux-gnu \
+            libvulkan-dev mesa-vulkan-drivers
 
       - name: Build and test (x86-64)
         run: |
@@ -54,6 +57,18 @@ jobs:
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build/asan
           ctest --test-dir build/asan --output-on-failure
+          cmake -S layer -B build/layer-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="$SAN" -DCMAKE_CXX_FLAGS="$SAN" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build/layer-asan
+          ctest --test-dir build/layer-asan --output-on-failure
+
+      - name: Build and test the compositor capture layer on lavapipe (x86-64)
+        run: |
+          cmake -S layer -B build/layer -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/layer
+          ctest --test-dir build/layer --output-on-failure --verbose
 
       - name: Cross-build the driver and guest tools for the Steam Frame userland (aarch64)
         run: |
@@ -69,6 +84,19 @@ jobs:
           aarch64-linux-gnu-strip -o build/guest-bin/s2q-bridge-probe build/arm64/bridge/s2q-bridge-probe
           file build/guest-bin/s2q-bridge-probe | grep -q 'statically linked'
 
+      - name: Cross-build the compositor capture layer (aarch64)
+        run: |
+          cmake -S layer -B build/layer-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LAYER_TESTS=OFF \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake"
+          cmake --build build/layer-arm64
+          so=build/layer-arm64/layer/libVkLayer_s2q_capture.so
+          file "$so"
+          aarch64-linux-gnu-strip "$so"
+          aarch64-linux-gnu-nm -D --defined-only "$so"
+          test "$(aarch64-linux-gnu-nm -D --defined-only "$so" | awk '$2 == "T"' | wc -l)" = 3
+          if aarch64-linux-gnu-readelf -d "$so" | grep -E 'NEEDED.*(libstdc|libvulkan)'; then exit 1; fi
+          python3 -m json.tool build/layer-arm64/layer/VkLayer_s2q_capture.json >/dev/null
+
       - uses: actions/upload-artifact@v7
         with:
           name: driver-steam2quest-linuxarm64
@@ -78,6 +106,11 @@ jobs:
         with:
           name: guest-bin-linuxarm64
           path: build/guest-bin/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: capture-layer-linuxarm64
+          path: build/layer-arm64/layer/
           if-no-files-found: error
 
   proot-linux:
@@ -158,6 +191,11 @@ jobs:
         with:
           name: guest-bin-linuxarm64
           path: android/app/src/main/assets/guest/bin
+      - name: Fetch the aarch64 capture layer
+        uses: actions/download-artifact@v8
+        with:
+          name: capture-layer-linuxarm64
+          path: android/app/src/main/assets/guest/layer
 
       - name: Core tests
         working-directory: android
@@ -175,7 +213,8 @@ jobs:
                    lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so \
                    lib/x86_64/libproot.so lib/x86_64/libproot-loader.so \
                    assets/guest/driver/steam2quest/bin/linuxarm64/driver_steam2quest.so \
-                   assets/guest/bin/s2q-bridge-probe assets/guest/session/s2q-session; do
+                   assets/guest/bin/s2q-bridge-probe assets/guest/session/s2q-session \
+                   assets/guest/layer/libVkLayer_s2q_capture.so assets/guest/layer/VkLayer_s2q_capture.json; do
             unzip -l "$apk" | grep -q " $f\$" || { echo "missing from the APK: $f"; exit 1; }
           done
 

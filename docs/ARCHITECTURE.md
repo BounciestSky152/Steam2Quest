@@ -152,28 +152,48 @@ drivers share the GPU through the kernel the same way two Android apps do.
 
 ## Frames
 
-This part is **not written yet**. It is the main missing piece.
+The capture layer (`layer/`, `VK_LAYER_S2Q_capture`) carries frames from
+`vrcompositor` to the bridge. It is tested on lavapipe but has not met the
+real `vrcompositor` yet.
 
-On Linux, `vrcompositor` drives the headset in **direct mode**. It looks for a
-display whose EDID matches the HMD (`VK_KHR_display`,
-`VK_EXT_acquire_drm_display`) and presents its final, distorted eye images
-there. The guest has no such display. A Vulkan layer loaded into
-`vrcompositor` will stand in for it, the way ALVR's Linux layer does:
+On Linux, `vrcompositor` drives the headset in **direct mode**. It finds the
+HMD's display (`VK_KHR_display`, and `VK_EXT_acquire_xlib_display` or
+`VK_EXT_acquire_drm_display` to take it from the desktop) and presents its
+final eye images there. The guest has no such display, so the layer stands in
+for one, the way ALVR's Linux layer does:
 
-1. **Fake the display.** Answer `vkGetPhysicalDeviceDisplayPropertiesKHR` and
-   friends with one display named after the HMD's EDID (`S2Q`/`0x5133`; the
-   driver reports `IsDisplayOnDesktop = false` and
-   `IsDisplayRealDisplay = true`). Let `vrcompositor` "acquire" it and create a
-   display-plane surface.
-2. **Own the swapchain.** Create the swapchain images as ordinary images
-   inside the layer.
-3. **Capture on present.** In `vkQueuePresentKHR`, copy the presented image
-   into a free bridge frame slot: RGBA8 sRGB, both eyes side by side, rows top
-   to bottom. Record the head pose the frame was rendered for, from
-   `vrcompositor`'s pose for that frame, then mark the slot READY and send
-   `FRAME_READY`.
-4. **Pace.** Block present against the host's cadence (`xrWaitFrame`) so
-   `vrcompositor`'s vsync estimate follows the Quest's display.
+1. **A virtual display.** It answers every way of finding a display
+   (`vkGetPhysicalDeviceDisplay[Plane]Properties[2]KHR`, mode and plane
+   queries, `vkGetRandROutputDisplayEXT`, `vkGetDrmDisplayEXT`) with one
+   display sized like the Quest's (both eyes side by side) at its refresh
+   rate. Acquiring that display succeeds, and so does creating a display-plane
+   surface on it. The instance extensions involved are provided by the layer,
+   so this works on a driver that has none of them.
+2. **Owned swapchains.** Swapchains on that surface are made of ordinary
+   images the layer creates. Acquire hands them out in turn and signals the
+   app's semaphore or fence on a queue.
+3. **Capture on present.** When an image is acquired, the layer records the
+   Quest's head pose from the bridge. On present it waits for the app's
+   rendering, blits the image into an RGBA8 staging image (this also swaps
+   BGRA, and scales if sizes differ), and copies it to a host-visible buffer.
+   Then it writes it into a free bridge frame slot with that pose and sends
+   `FRAME_READY`. The bytes are kept as presented: sRGB-encoded either way.
+4. **vblank.** `VK_EXT_display_control` is emulated: display events are
+   fences that signal at the Quest's next vsync, derived from the host's
+   predicted display times. The vblank counter follows the same clock.
+
+If `vrcompositor` uses **extended mode** instead, rendering into a desktop
+window (driver setting `displayMode: "window"`), the layer captures any window
+swapchain the size of the headset. It adds `TRANSFER_SRC` to the images, then
+lets the real present go ahead after its copy.
+
+The layer is an implicit layer. The session script installs its manifest in
+`~/.local/share/vulkan/implicit_layer.d` and enables it with `S2Q_CAPTURE=1`.
+It only acts in the process named by `S2Q_CAPTURE_PROCESS` (`vrcompositor`)
+and passes everything through elsewhere. It serializes queue submissions on
+the queues it uses and logs every display path it is asked for to
+`capture.log`. Which path the Frame's `vrcompositor` takes is the first thing
+to read there on a headset.
 
 The driver reports identity distortion, so `vrcompositor` output is the
 undistorted eye images. The Quest compositor then does the lens correction.

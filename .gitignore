@@ -41,3 +41,4 @@ steamframe-*
 android/app/src/main/jniLibs/
 android/app/src/main/assets/guest/bin/
 android/app/src/main/assets/guest/driver/steam2quest/
+android/app/src/main/assets/guest/layer/

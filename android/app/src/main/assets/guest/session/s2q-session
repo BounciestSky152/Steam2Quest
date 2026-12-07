@@ -69,11 +69,20 @@ for mesa in "${S2Q_MESA:-}" "$HOME/.local/share/steam2quest/mesa" "$S2Q/mesa"; d
     fi
 done
 
-# Frame capture layer for vrcompositor (see docs/ARCHITECTURE.md#frames).
-if ls "$S2Q"/layer/*.json >/dev/null 2>&1; then
-    export VK_ADD_LAYER_PATH="$S2Q/layer${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+# Frame capture layer for vrcompositor (see docs/ARCHITECTURE.md#frames). It
+# is an implicit layer, so it loads into vrcompositor however that is started;
+# it only acts in the process named by S2Q_CAPTURE_PROCESS.
+layer_json="$HOME/.local/share/vulkan/implicit_layer.d/VkLayer_s2q_capture.json"
+if [ -f "$S2Q/layer/libVkLayer_s2q_capture.so" ] && [ "${S2Q_CAPTURE:-1}" != 0 ]; then
+    mkdir -p "${layer_json%/*}"
+    sed "s|\"./libVkLayer_s2q_capture.so\"|\"$S2Q/layer/libVkLayer_s2q_capture.so\"|" \
+        "$S2Q/layer/VkLayer_s2q_capture.json" > "$layer_json"
     export S2Q_CAPTURE=1
-    log "compositor capture layer: $S2Q/layer"
+    export S2Q_CAPTURE_LOG="${S2Q_CAPTURE_LOG:-/var/log/steam2quest/capture.log}"
+    log "compositor capture layer installed (log: $S2Q_CAPTURE_LOG)"
+else
+    rm -f "$layer_json"
+    log "compositor capture layer: not installed"
 fi
 
 # ------------------------------------------------------------------- D-Bus

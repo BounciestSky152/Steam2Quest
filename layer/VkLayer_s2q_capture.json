@@ -1,0 +1,36 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_S2Q_capture",
+    "type": "GLOBAL",
+    "library_path": "./libVkLayer_s2q_capture.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Steam2Quest: sends SteamVR's compositor output to the Quest",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "instance_extensions": [
+      { "name": "VK_KHR_display", "spec_version": "23" },
+      { "name": "VK_KHR_get_display_properties2", "spec_version": "1" },
+      { "name": "VK_EXT_direct_mode_display", "spec_version": "1" },
+      { "name": "VK_EXT_acquire_xlib_display", "spec_version": "1" },
+      { "name": "VK_EXT_acquire_drm_display", "spec_version": "1" },
+      { "name": "VK_EXT_display_surface_counter", "spec_version": "1" }
+    ],
+    "device_extensions": [
+      {
+        "name": "VK_EXT_display_control",
+        "spec_version": "1",
+        "entrypoints": [
+          "vkDisplayPowerControlEXT",
+          "vkRegisterDeviceEventEXT",
+          "vkRegisterDisplayEventEXT",
+          "vkGetSwapchainCounterEXT"
+        ]
+      }
+    ],
+    "enable_environment": { "S2Q_CAPTURE": "1" },
+    "disable_environment": { "S2Q_CAPTURE_DISABLE": "1" }
+  }
+}

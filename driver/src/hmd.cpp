@@ -57,7 +57,14 @@ vr::EVRInitError HmdDevice::Activate(uint32_t object_id) {
     props->SetFloatProperty(container_, vr::Prop_DisplayFrequency_Float, d.refresh_hz);
     props->SetFloatProperty(container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
                             d.seconds_vsync_to_photons);
-    props->SetBoolProperty(container_, vr::Prop_IsOnDesktop_Bool, false);
+    {
+        char mode[32] = "";
+        vr::EVRSettingsError err = vr::VRSettingsError_None;
+        vr::VRSettings()->GetString(kSettingsSection, "displayMode", mode, sizeof(mode), &err);
+        on_desktop_ = err == vr::VRSettingsError_None && !strcmp(mode, "window");
+        DriverLog("display mode: %s", on_desktop_ ? "window (extended)" : "direct");
+    }
+    props->SetBoolProperty(container_, vr::Prop_IsOnDesktop_Bool, on_desktop_);
     props->SetBoolProperty(container_, vr::Prop_DisplayDebugMode_Bool, false);
     props->SetBoolProperty(container_, vr::Prop_HasDriverDirectModeComponent_Bool, false);
     // The compositor capture layer recognises the virtual display by EDID.

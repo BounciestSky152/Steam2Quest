@@ -12,10 +12,11 @@ Each milestone ends with something that can be checked on a headset.
 
 ## M1: Boot the userland
 
-- [ ] **PRoot for Android.** Build `proot` and its loader with the NDK
-      (static talloc), ship them as `jniLibs/arm64-v8a/libproot.so` and
-      `libproot-loader.so`, and add the build to CI.
-      ([termux/proot](https://github.com/termux/proot) is the usual base.)
+- [x] **PRoot for Android.** `android/proot/build-proot.sh` builds
+      [termux/proot](https://github.com/termux/proot) and its loader with the
+      NDK (static talloc) into `jniLibs/<abi>/libproot.so` and
+      `libproot-loader.so`. CI checks the launch path in a test rootfs on
+      Linux and runs the whole app on an x86-64 Android emulator.
 - [ ] Start with `S2Q_SKIP_STEAMVR=1` and `S2Q_SESSION_CMD="bash -lc 'id; uname -a; ls /opt/steamvr'"`
       and get a clean log.
 - [ ] Phantom-process limits: detect them and explain the fix in the app.
@@ -41,11 +42,14 @@ Each milestone ends with something that can be checked on a headset.
 
 ## M4: Pixels
 
-- [ ] `vrcompositor` Vulkan capture layer (see
-      [ARCHITECTURE.md#frames](ARCHITECTURE.md#frames)): fake direct-mode
-      display, layer-owned swapchain, copy to frame slots on present.
-- [ ] Frame pacing to the host's `xrWaitFrame`. Report vsync timing to
-      SteamVR.
+- [x] `vrcompositor` Vulkan capture layer (see
+      [ARCHITECTURE.md#frames](ARCHITECTURE.md#frames)): virtual direct-mode
+      display, layer-owned swapchains, copy to frame slots on present,
+      window capture for extended mode, emulated vblank. Tested on lavapipe.
+- [ ] Find out from `capture.log` which display path the Frame's
+      `vrcompositor` takes, and fill any gaps.
+- [ ] Frame pacing to the host's `xrWaitFrame` (vblank already follows the
+      host's display clock). Report vsync timing to SteamVR.
 - [ ] Check sRGB handling and eye order in a test scene.
 - [ ] The SteamVR dashboard and Steam library are visible and usable.
 

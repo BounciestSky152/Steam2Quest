@@ -1,8 +1,10 @@
 # Building
 
-CI (`.github/workflows/build.yml`) builds and tests everything on every push.
-It uploads the debug APK (`steam2quest-debug-apk`) and the aarch64 driver
-(`driver-steam2quest-linuxarm64`) as artifacts. To build locally:
+CI (`.github/workflows/build.yml`) builds and tests everything on every push,
+including PRoot inside a test rootfs on Linux and the whole app on an Android
+emulator. It uploads the debug APK (`steam2quest-debug-apk`) and the aarch64
+guest pieces (`driver-steam2quest-linuxarm64`, `capture-layer-linuxarm64`,
+`guest-bin-linuxarm64`) as artifacts. To build locally:
 
 ## Image tool
 
@@ -41,13 +43,47 @@ Then point the driver at the simulator's socket. Either start SteamVR with
 `"driver_steam2quest": { "socketPath": "/tmp/s2q.sock" }` in
 `steamvr.vrsettings`.
 
+## Compositor capture layer (Linux)
+
+The layer (`layer/`) is a Vulkan layer for SteamVR's `vrcompositor`. Its test
+runs on Mesa's software Vulkan driver (lavapipe), so it needs no GPU:
+
+```bash
+sudo apt install libvulkan-dev mesa-vulkan-drivers
+```
+
+```bash
+cmake -S layer -B build/layer -G Ninja && cmake --build build/layer && ctest --test-dir build/layer --output-on-failure
+```
+
+For the headset:
+
+```bash
+cmake -S layer -B build/layer-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LAYER_TESTS=OFF -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake" && cmake --build build/layer-arm64
+```
+
+The layer and its manifest end up in `build/layer-arm64/layer/`.
+
 ## Quest app
 
 Needs JDK 17 and the Android SDK, with NDK and CMake 3.22.1 (Android Studio
 installs them on first sync). The Gradle wrapper is in `android/`.
 
+The APK carries the aarch64 guest pieces built above, and PRoot (below):
+
 ```bash
 mkdir -p android/app/src/main/assets/guest/driver && cp -r build/arm64/steam2quest android/app/src/main/assets/guest/driver/
+```
+
+```bash
+mkdir -p android/app/src/main/assets/guest/layer && cp build/layer-arm64/layer/* android/app/src/main/assets/guest/layer/
+```
+
+The guest tools need a static build (`-DS2Q_STATIC_TOOLS=ON` on the arm64
+driver build above):
+
+```bash
+mkdir -p android/app/src/main/assets/guest/bin && cp build/arm64/bridge/s2q-bridge-probe android/app/src/main/assets/guest/bin/
 ```
 
 ```bash
@@ -63,20 +99,25 @@ cd android && ./gradlew -Ps2q.coreOnly :core:test
 
 ### PRoot
 
-The APK needs two files that aren't built here yet (see the
-[roadmap](ROADMAP.md#m1-boot-the-userland)):
+`android/proot/build-proot.sh` builds Termux's PRoot (pinned to a release)
+with the NDK, against a static talloc, and installs it into the app:
 
 ```
 android/app/src/main/jniLibs/arm64-v8a/libproot.so          # the proot executable
 android/app/src/main/jniLibs/arm64-v8a/libproot-loader.so   # its loader
 ```
 
-They must be **position-independent executables built for Android**
-(bionic, arm64-v8a), with no shared-library dependencies outside the system.
-In practice that means linking talloc statically. They're named `lib*.so`
-only so the package manager extracts them to `nativeLibraryDir`, the one
-place Android lets an app exec from. Without them, the app says so and
-won't start a session.
+They're named `lib*.so` only so the package manager extracts them to
+`nativeLibraryDir`, the one place Android lets an app exec from. The build
+needs the NDK (`ANDROID_NDK_HOME`) and GNU awk:
+
+```bash
+android/proot/build-proot.sh arm64-v8a
+```
+
+Add `x86_64` to also build for the emulator (then build the APK with
+`-Ps2q.abis=arm64-v8a,x86_64`). Without PRoot, the app says so and won't start
+a session.
 
 ## Headset setup
 
@@ -120,4 +161,21 @@ S2Q_SKIP_STEAMVR=1               # don't start SteamVR
 S2Q_SESSION_CMD="steam -gamepadui"   # replace the gamescope + Steam command
 S2Q_STEAMVR=/opt/steamvr         # where SteamVR is
 S2Q_MESA=/home/steamos/mesa      # a Turnip/Zink build to use
+S2Q_BRIDGE_WAIT=300              # seconds to wait for the headset view
+S2Q_CAPTURE=0                    # don't install the compositor capture layer
+S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
+S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
+```
+
+The capture layer logs to `files/logs/capture.log` (`/var/log/steam2quest`
+in the guest), next to `session.log`.
+
+The SteamVR driver's `displayMode` setting chooses how `vrcompositor` reaches
+the headset. `"direct"` (the default) has it drive the layer's virtual display.
+`"window"` has it render into a desktop window the size of the headset, which
+the layer captures instead. Set it in
+`~/.config/openvr/config/steamvr.vrsettings`:
+
+```json
+"driver_steam2quest": { "displayMode": "window" }
 ```

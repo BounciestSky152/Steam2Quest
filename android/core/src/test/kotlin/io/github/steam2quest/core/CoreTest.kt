@@ -239,6 +239,7 @@ class CoreTest {
         assertTrue("/dev" in binds)
         assertTrue("${layout.bridgeDir}:/run/steam2quest" in binds)
         assertTrue("${layout.shm}:/dev/shm" in binds)
+        assertTrue("${layout.logs}:/var/log/steam2quest" in binds)
         assertTrue("${layout.overlay.resolve("session/noop")}:/usr/share/deckard/steamvr-health-check" in binds)
         assertFalse(binds.any { it.endsWith(":/usr/bin/steam-health-check") })  // not in this rootfs
         // Guest command runs from a clean environment, after all PRoot options.

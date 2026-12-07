@@ -21,6 +21,8 @@ object ProotCommand {
     const val GUEST_HOME = "/home/steamos"
     const val GUEST_OVERLAY = "/opt/steam2quest"
     const val GUEST_BRIDGE_DIR = "/run/steam2quest"
+    /** Guest-side logs (the capture layer's) land next to session.log. */
+    const val GUEST_LOGS = "/var/log/steam2quest"
 
     /**
      * SteamOS services that "repair" a Steam install (by deleting it) after
@@ -62,6 +64,7 @@ object ProotCommand {
             Bind(layout.home.toString(), GUEST_HOME),
             Bind(layout.tmp.toString(), "/tmp"),
             Bind(layout.overlay.toString(), GUEST_OVERLAY),
+            Bind(layout.logs.toString(), GUEST_LOGS),
             Bind(layout.resolvConf.toString(), "/etc/resolv.conf"),
         )
         val noop = layout.overlay.resolve("session/noop")

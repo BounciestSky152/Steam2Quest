@@ -115,6 +115,8 @@ class ProotIntegrationTest {
         check("hardlink", "x")
         check("socket", "yes")
         check("shm", "ok")
+        check("logs", "ok")
+        assertEquals("from-guest", Files.readString(layout.logs.resolve("selftest.txt")).trim())
         check("probe", "0")
         check("done", "yes")
         assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
@@ -153,6 +155,7 @@ class ProotIntegrationTest {
             echo x > /tmp/a && ln /tmp/a /tmp/b && echo "CHECK hardlink=${'$'}(cat /tmp/b)"
             [ -S /run/steam2quest/bridge.sock ] && echo "CHECK socket=yes"
             touch /dev/shm/s2q-test && echo "CHECK shm=ok"
+            echo from-guest > /var/log/steam2quest/selftest.txt && echo "CHECK logs=ok"
             /opt/steam2quest/bin/s2q-bridge-probe --timeout 5
             echo "CHECK probe=${'$'}?"
             echo "CHECK done=yes"

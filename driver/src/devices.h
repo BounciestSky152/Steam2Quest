@@ -38,7 +38,7 @@ public:
 
     // IVRDisplayComponent
     void GetWindowBounds(int32_t *x, int32_t *y, uint32_t *width, uint32_t *height) override;
-    bool IsDisplayOnDesktop() override { return false; }
+    bool IsDisplayOnDesktop() override { return on_desktop_; }
     bool IsDisplayRealDisplay() override { return true; }
     void GetRecommendedRenderTargetSize(uint32_t *width, uint32_t *height) override;
     void GetEyeOutputViewport(vr::EVREye eye, uint32_t *x, uint32_t *y, uint32_t *width,
@@ -64,6 +64,10 @@ private:
     vr::VRInputComponentHandle_t proximity_ = vr::k_ulInvalidInputComponentHandle;
     vr::DriverPose_t last_pose_{};
     bool last_present_ = false;
+    // displayMode setting: "direct" (default; the capture layer provides the
+    // headset's display) or "window" (extended mode: vrcompositor renders into
+    // a desktop window the size of the headset, which the layer captures).
+    bool on_desktop_ = false;
 };
 
 // ---------------------------------------------------------------------------

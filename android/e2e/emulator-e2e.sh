@@ -29,6 +29,21 @@ start() {  # am start ignores errors in its exit status
     out=$(adb shell am start "$@" -n "$activity" 2>&1 | tr -d '\r')
     case "$out" in *Error*) fail "am start: $out" ;; esac
 }
+# Copies a local file into the app's storage. ("adb exec-in" streaming can
+# truncate, so the file goes through /data/local/tmp, which run-as can read.)
+put() {  # local-file app-relative-path [mode]
+    local tmp=/data/local/tmp/s2q-e2e-$$
+    adb push "$1" "$tmp" >/dev/null
+    adb shell chmod 644 "$tmp"
+    # adb shell joins its arguments into one device command line: quote for it.
+    adb shell "run-as $pkg sh -c 'mkdir -p $(dirname "$2") && cp $tmp $2 && chmod ${3:-600} $2'"
+    adb shell rm -f "$tmp"
+    local size want
+    size=$(as_app stat -c %s "$2" | tr -d '\r')
+    want=$(stat -c %s "$1")
+    [ "$size" = "$want" ] || fail "copy of $1 is $size bytes, expected $want"
+}
+work=$(mktemp -d)
 wait_until() {  # seconds, description, command...
     local secs=$1 what=$2; shift 2
     local end=$((SECONDS + secs))
@@ -48,9 +63,7 @@ adb logcat -c || true
 
 echo "== copy the bundle into app storage"
 start -W   # creates the data directories
-adb exec-in run-as "$pkg" sh -c 'mkdir -p files && cat > files/test-bundle.tar.gz' < "$bundle"
-size=$(as_app stat -c %s files/test-bundle.tar.gz | tr -d '\r')
-[ "$size" = "$(stat -c %s "$bundle")" ] || fail "bundle copy is $size bytes"
+put "$bundle" files/test-bundle.tar.gz
 
 echo "== install it through the app"
 start --es s2q.install test-bundle.tar.gz
@@ -59,9 +72,9 @@ as_app ls files/runtime/rootfs/bin/bash >/dev/null || fail "rootfs not unpacked"
 echo "installed: $(as_app cat files/runtime/manifest.json | tr -d '\r' | grep -o '"description": *"[^"]*"')"
 
 echo "== configure and start the guest session"
-printf '%s\n' "S2Q_BRIDGE_WAIT=2" "S2Q_SESSION_CMD=/home/steamos/selftest" \
-    | adb exec-in run-as "$pkg" sh -c 'mkdir -p files/home/.config/steam2quest && cat > files/home/.config/steam2quest/session.conf'
-cat <<'EOF' | adb exec-in run-as "$pkg" sh -c 'cat > files/home/selftest && chmod 755 files/home/selftest'
+printf '%s\n' "S2Q_BRIDGE_WAIT=2" "S2Q_SESSION_CMD=/home/steamos/selftest" > "$work/session.conf"
+put "$work/session.conf" files/home/.config/steam2quest/session.conf
+cat > "$work/selftest" <<'EOF'
 #!/bin/sh
 echo "CHECK uid=$(id -u)"
 echo "CHECK user=$(id -un)"
@@ -69,11 +82,13 @@ echo "CHECK home=$HOME"
 echo "CHECK nameservers=$(grep -c '^nameserver' /etc/resolv.conf)"
 echo x > /tmp/a && ln /tmp/a /tmp/b && echo "CHECK hardlink=$(cat /tmp/b)"
 touch /dev/shm/s2q && echo "CHECK shm=ok"
+echo x > /var/log/steam2quest/e2e.txt && echo "CHECK logs=ok"
 echo "CHECK proc=$(cat /proc/self/status | grep -c '^Pid:')"
 echo "CHECK kernel=$(uname -m)"
 /usr/bin/s2q-bridge-probe --timeout 1 >/dev/null 2>&1; echo "CHECK probe_without_bridge=$?"
 echo "CHECK done=yes"
 EOF
+put "$work/selftest" files/home/selftest 755
 start --ez s2q.start_guest true
 wait_until 180 "the session to finish" sh -c "adb shell run-as $pkg cat files/logs/session.log | grep -q 'session exited with status'"
 
@@ -90,6 +105,7 @@ check user steamos
 check home /home/steamos
 check hardlink x
 check shm ok
+check logs ok
 check proc 1
 check kernel x86_64
 check probe_without_bridge 2

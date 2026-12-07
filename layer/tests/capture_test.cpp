@@ -1,0 +1,603 @@
+// Tests the capture layer on Mesa's lavapipe, against a real bridge server:
+//
+//   direct mode  - finds the headset's display through VK_KHR_display and the
+//                  acquire extensions, presents to it, and checks that each
+//                  frame reaches the bridge with the right pixels and the head
+//                  pose of the moment the image was acquired; vblank events.
+//   window mode  - a swapchain the size of the headset on an ordinary surface
+//                  (VK_EXT_headless_surface) is captured; other sizes are not.
+//   inactive     - in a process the layer isn't meant for, it stays out of
+//                  the way.
+//
+// Run through ctest, which installs the layer as an implicit layer in a
+// private XDG_DATA_HOME and selects lavapipe.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <vulkan/vulkan.h>
+
+#include <unistd.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "s2q/bridge_client.hpp"
+#include "s2q/bridge_server.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                 \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+            g_failures++;                                                           \
+        }                                                                           \
+    } while (0)
+
+#define VK(call)                                                                              \
+    do {                                                                                      \
+        VkResult r_ = (call);                                                                 \
+        if (r_ != VK_SUCCESS) {                                                               \
+            fprintf(stderr, "%s:%d: %s returned %d\n", __FILE__, __LINE__, #call, int(r_)); \
+            exit(1);                                                                          \
+        }                                                                                     \
+    } while (0)
+
+constexpr uint32_t kEyeW = 64, kEyeH = 48, kW = kEyeW * 2, kH = kEyeH;
+
+s2q::BridgeServer g_server;
+
+s2q_pose Pose(float angle, float y) {
+    s2q_pose p{};
+    p.orientation[1] = std::sin(angle / 2);
+    p.orientation[3] = std::cos(angle / 2);
+    p.position[1] = y;
+    p.flags = S2Q_POSE_ORIENTATION_VALID | S2Q_POSE_POSITION_VALID | S2Q_POSE_ORIENTATION_TRACKED |
+              S2Q_POSE_POSITION_TRACKED;
+    return p;
+}
+
+void Publish(const s2q_pose &head, int64_t t) {
+    s2q_tracking tr{};
+    tr.sample_time_ns = s2q::NowNs();
+    tr.pose_time_ns = t;
+    tr.head = head;
+    tr.user_present = 1;
+    g_server.PublishTracking(tr);
+}
+
+// Waits for the next frame from the layer; -1 on timeout.
+int NextFrame(int timeout_ms) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < end) {
+        int slot = g_server.AcquireLatestFrame();
+        if (slot >= 0) return slot;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return -1;
+}
+
+// The test image: R = x, G = y, B = tag.
+void Pattern(uint32_t x, uint32_t y, uint8_t tag, uint8_t rgba[4]) {
+    rgba[0] = static_cast<uint8_t>(x * 255 / (kW - 1));
+    rgba[1] = static_cast<uint8_t>(y * 255 / (kH - 1));
+    rgba[2] = tag;
+    rgba[3] = 255;
+}
+
+// Checks a received frame against Pattern(tag) and the expected pose.
+void CheckFrame(int slot, uint8_t tag, const s2q_pose &pose, int64_t pose_time, uint64_t index) {
+    const s2q_frame_slot *meta = g_server.FrameSlot(slot);
+    const uint8_t *data = g_server.FrameData(slot);
+    CHECK(meta->width == kW && meta->height == kH);
+    CHECK(meta->frame_index == index);
+    CHECK(meta->pose_time_ns == pose_time);
+    CHECK(std::memcmp(meta->head.orientation, pose.orientation, sizeof(pose.orientation)) == 0);
+    CHECK(std::memcmp(meta->head.position, pose.position, sizeof(pose.position)) == 0);
+    int bad = 0;
+    for (uint32_t y = 0; y < kH; y++) {
+        for (uint32_t x = 0; x < kW; x++) {
+            uint8_t want[4];
+            Pattern(x, y, tag, want);
+            const uint8_t *got = data + y * meta->stride + x * 4;
+            if (std::memcmp(got, want, 4) != 0) {
+                if (bad++ < 3)
+                    fprintf(stderr, "pixel %u,%u: got %u %u %u %u, want %u %u %u %u\n", x, y, got[0], got[1], got[2],
+                            got[3], want[0], want[1], want[2], want[3]);
+            }
+        }
+    }
+    CHECK(bad == 0);
+}
+
+template <typename T>
+T Proc(VkInstance instance, const char *name) {
+    auto f = reinterpret_cast<T>(vkGetInstanceProcAddr(instance, name));
+    if (!f) {
+        fprintf(stderr, "missing %s\n", name);
+        exit(1);
+    }
+    return f;
+}
+
+template <typename T>
+T DProc(VkDevice device, const char *name) {
+    auto f = reinterpret_cast<T>(vkGetDeviceProcAddr(device, name));
+    if (!f) {
+        fprintf(stderr, "missing %s\n", name);
+        exit(1);
+    }
+    return f;
+}
+
+VkInstance MakeInstance(std::vector<const char *> exts) {
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "s2q-capture-test";
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &app;
+    ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    ci.ppEnabledExtensionNames = exts.data();
+    VkInstance instance;
+    VK(vkCreateInstance(&ci, nullptr, &instance));
+    return instance;
+}
+
+VkPhysicalDevice FirstDevice(VkInstance instance) {
+    uint32_t n = 1;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    VkResult r = vkEnumeratePhysicalDevices(instance, &n, &pd);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !pd) {
+        fprintf(stderr, "no Vulkan device (is lavapipe installed?)\n");
+        exit(1);
+    }
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(pd, &props);
+    printf("device: %s\n", props.deviceName);
+    return pd;
+}
+
+// A device, its queue and what's needed to draw the test pattern.
+struct Gpu {
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkBuffer upload = VK_NULL_HANDLE;
+    VkDeviceMemory upload_mem = VK_NULL_HANDLE;
+    uint8_t *upload_ptr = nullptr;
+    VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+
+    void Init(VkPhysicalDevice phys, std::vector<const char *> exts) {
+        pd = phys;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qi.queueFamilyIndex = 0;
+        qi.queueCount = 1;
+        qi.pQueuePriorities = &prio;
+        VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        ci.queueCreateInfoCount = 1;
+        ci.pQueueCreateInfos = &qi;
+        ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        ci.ppEnabledExtensionNames = exts.data();
+        VK(vkCreateDevice(pd, &ci, nullptr, &device));
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        VK(vkCreateCommandPool(device, &pi, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VK(vkAllocateCommandBuffers(device, &ai, &cmd));
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = 256 * 256 * 4;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VK(vkCreateBuffer(device, &bi, nullptr, &upload));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, upload, &req);
+        VkPhysicalDeviceMemoryProperties mem;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mem);
+        VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mi.allocationSize = req.size;
+        for (uint32_t i = 0; i < mem.memoryTypeCount; i++) {
+            const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) {
+                mi.memoryTypeIndex = i;
+                break;
+            }
+        }
+        VK(vkAllocateMemory(device, &mi, nullptr, &upload_mem));
+        VK(vkBindBufferMemory(device, upload, upload_mem, 0));
+        VK(vkMapMemory(device, upload_mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void **>(&upload_ptr)));
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VK(vkCreateSemaphore(device, &si, nullptr, &acquired));
+        VK(vkCreateSemaphore(device, &si, nullptr, &rendered));
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK(vkCreateFence(device, &fi, nullptr, &fence));
+    }
+
+    void Destroy() {
+        vkDeviceWaitIdle(device);
+        vkDestroyFence(device, fence, nullptr);
+        vkDestroySemaphore(device, acquired, nullptr);
+        vkDestroySemaphore(device, rendered, nullptr);
+        vkDestroyBuffer(device, upload, nullptr);
+        vkFreeMemory(device, upload_mem, nullptr);
+        vkDestroyCommandPool(device, pool, nullptr);
+        vkDestroyDevice(device, nullptr);
+    }
+
+    // Acquires an image of `swapchain`, fills it with Pattern(tag) and
+    // presents it. `bgra` says how the swapchain stores its channels.
+    void DrawAndPresent(VkSwapchainKHR swapchain, const std::vector<VkImage> &images, uint32_t w, uint32_t h,
+                        bool bgra, uint8_t tag) {
+        uint32_t index = 0;
+        VK(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index));
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t px[4];
+                Pattern(x, y, tag, px);
+                uint8_t *o = upload_ptr + (y * w + x) * 4;
+                o[0] = bgra ? px[2] : px[0];
+                o[1] = px[1];
+                o[2] = bgra ? px[0] : px[2];
+                o[3] = px[3];
+            }
+        }
+        vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK(vkBeginCommandBuffer(cmd, &bi));
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = images[index];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cmd, upload, images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = 0;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &b);
+        VK(vkEndCommandBuffer(cmd));
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &acquired;
+        si.pWaitDstStageMask = &stage;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &rendered;
+        VK(vkResetFences(device, 1, &fence));
+        VK(vkQueueSubmit(queue, 1, &si, fence));
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &rendered;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain;
+        pi.pImageIndices = &index;
+        VkResult result = VK_ERROR_UNKNOWN;
+        pi.pResults = &result;
+        VkResult r = vkQueuePresentKHR(queue, &pi);
+        CHECK(r == VK_SUCCESS);
+        CHECK(result == VK_SUCCESS);
+        VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+    }
+};
+
+VkSwapchainKHR MakeSwapchain(VkDevice device, VkSurfaceKHR surface, VkFormat format, uint32_t w, uint32_t h,
+                             std::vector<VkImage> *images) {
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.surface = surface;
+    ci.minImageCount = 2;
+    ci.imageFormat = format;
+    ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.imageExtent = {w, h};
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    ci.clipped = VK_TRUE;
+    VkSwapchainKHR swapchain;
+    VK(vkCreateSwapchainKHR(device, &ci, nullptr, &swapchain));
+    uint32_t n = 0;
+    VK(vkGetSwapchainImagesKHR(device, swapchain, &n, nullptr));
+    images->resize(n);
+    VK(vkGetSwapchainImagesKHR(device, swapchain, &n, images->data()));
+    return swapchain;
+}
+
+bool HasLayer() {
+    uint32_t n = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    std::vector<VkLayerProperties> layers(n);
+    vkEnumerateInstanceLayerProperties(&n, layers.data());
+    for (auto &l : layers)
+        if (!strcmp(l.layerName, "VK_LAYER_S2Q_capture")) return true;
+    return false;
+}
+
+// ------------------------------------------------------------- direct mode
+
+void TestDirectMode() {
+    printf("== direct mode\n");
+    VkInstance instance = MakeInstance({VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME,
+                                        VK_KHR_GET_DISPLAY_PROPERTIES_2_EXTENSION_NAME,
+                                        VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME,
+                                        VK_EXT_ACQUIRE_DRM_DISPLAY_EXTENSION_NAME,
+                                        VK_EXT_DISPLAY_SURFACE_COUNTER_EXTENSION_NAME});
+    VkPhysicalDevice pd = FirstDevice(instance);
+
+    // Finding the headset.
+    auto getDisplays = Proc<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(instance, "vkGetPhysicalDeviceDisplayPropertiesKHR");
+    uint32_t n = 0;
+    VK(getDisplays(pd, &n, nullptr));
+    CHECK(n == 1);
+    VkDisplayPropertiesKHR dp{};
+    n = 1;
+    VK(getDisplays(pd, &n, &dp));
+    printf("display: %s %ux%u\n", dp.displayName, dp.physicalResolution.width, dp.physicalResolution.height);
+    CHECK(dp.displayName && strstr(dp.displayName, "Steam2Quest"));
+    CHECK(dp.physicalResolution.width == kW && dp.physicalResolution.height == kH);
+    const VkDisplayKHR display = dp.display;
+
+    auto getDisplays2 = Proc<PFN_vkGetPhysicalDeviceDisplayProperties2KHR>(instance, "vkGetPhysicalDeviceDisplayProperties2KHR");
+    VkDisplayProperties2KHR dp2{VK_STRUCTURE_TYPE_DISPLAY_PROPERTIES_2_KHR};
+    n = 1;
+    VK(getDisplays2(pd, &n, &dp2));
+    CHECK(n == 1 && dp2.displayProperties.display == display);
+
+    auto getDrmDisplay = Proc<PFN_vkGetDrmDisplayEXT>(instance, "vkGetDrmDisplayEXT");
+    auto acquireDrm = Proc<PFN_vkAcquireDrmDisplayEXT>(instance, "vkAcquireDrmDisplayEXT");
+    VkDisplayKHR drm = VK_NULL_HANDLE;
+    VK(getDrmDisplay(pd, -1, 42, &drm));
+    CHECK(drm == display);
+    VK(acquireDrm(pd, -1, display));
+
+    auto getModes = Proc<PFN_vkGetDisplayModePropertiesKHR>(instance, "vkGetDisplayModePropertiesKHR");
+    VkDisplayModePropertiesKHR mode{};
+    n = 1;
+    VK(getModes(pd, display, &n, &mode));
+    CHECK(n == 1);
+    CHECK(mode.parameters.refreshRate == 90000);
+    CHECK(mode.parameters.visibleRegion.width == kW && mode.parameters.visibleRegion.height == kH);
+
+    auto getPlanes = Proc<PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR>(instance, "vkGetPhysicalDeviceDisplayPlanePropertiesKHR");
+    VkDisplayPlanePropertiesKHR plane{};
+    n = 1;
+    VK(getPlanes(pd, &n, &plane));
+    CHECK(n == 1 && plane.currentDisplay == display);
+    auto planeDisplays = Proc<PFN_vkGetDisplayPlaneSupportedDisplaysKHR>(instance, "vkGetDisplayPlaneSupportedDisplaysKHR");
+    VkDisplayKHR supported = VK_NULL_HANDLE;
+    n = 1;
+    VK(planeDisplays(pd, 0, &n, &supported));
+    CHECK(n == 1 && supported == display);
+    auto planeCaps = Proc<PFN_vkGetDisplayPlaneCapabilitiesKHR>(instance, "vkGetDisplayPlaneCapabilitiesKHR");
+    VkDisplayPlaneCapabilitiesKHR caps{};
+    VK(planeCaps(pd, mode.displayMode, 0, &caps));
+    CHECK(caps.maxDstExtent.width == kW && caps.maxDstExtent.height == kH);
+
+    auto createSurface = Proc<PFN_vkCreateDisplayPlaneSurfaceKHR>(instance, "vkCreateDisplayPlaneSurfaceKHR");
+    VkDisplaySurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR};
+    si.displayMode = mode.displayMode;
+    si.planeIndex = 0;
+    si.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    si.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+    si.imageExtent = {kW, kH};
+    VkSurfaceKHR surface;
+    VK(createSurface(instance, &si, nullptr, &surface));
+
+    VkBool32 ok = VK_FALSE;
+    VK(vkGetPhysicalDeviceSurfaceSupportKHR(pd, 0, surface, &ok));
+    CHECK(ok);
+    VkSurfaceCapabilitiesKHR sc{};
+    VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface, &sc));
+    CHECK(sc.currentExtent.width == kW && sc.currentExtent.height == kH);
+    auto caps2 = Proc<PFN_vkGetPhysicalDeviceSurfaceCapabilities2EXT>(instance, "vkGetPhysicalDeviceSurfaceCapabilities2EXT");
+    VkSurfaceCapabilities2EXT sc2{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_EXT};
+    VK(caps2(pd, surface, &sc2));
+    CHECK(sc2.supportedSurfaceCounters & VK_SURFACE_COUNTER_VBLANK_BIT_EXT);
+    uint32_t nf = 0;
+    VK(vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface, &nf, nullptr));
+    std::vector<VkSurfaceFormatKHR> formats(nf);
+    VK(vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface, &nf, formats.data()));
+    bool has_bgra = false;
+    for (auto &f : formats) has_bgra |= f.format == VK_FORMAT_B8G8R8A8_UNORM;
+    CHECK(has_bgra);
+
+    // The layer offers VK_EXT_display_control even though lavapipe doesn't.
+    uint32_t ne = 0;
+    VK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr));
+    std::vector<VkExtensionProperties> dev_exts(ne);
+    VK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, dev_exts.data()));
+    bool has_control = false;
+    for (auto &e : dev_exts) has_control |= !strcmp(e.extensionName, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME);
+    CHECK(has_control);
+
+    Gpu gpu;
+    gpu.Init(pd, {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME});
+    std::vector<VkImage> images;
+    VkSwapchainKHR swapchain = MakeSwapchain(gpu.device, surface, VK_FORMAT_B8G8R8A8_UNORM, kW, kH, &images);
+    CHECK(images.size() >= 2);
+
+    // Frames: each carries the pose published before its image was acquired.
+    for (uint8_t k = 1; k <= 3; k++) {
+        const s2q_pose pose = Pose(0.3f * k, 1.5f + 0.01f * k);
+        const int64_t t = s2q::NowNs() + 11000000;
+        Publish(pose, t);
+        gpu.DrawAndPresent(swapchain, images, kW, kH, true, static_cast<uint8_t>(40 * k));
+        Publish(Pose(-1.0f, 0.0f), t + 5000000);  // later poses must not leak into the frame
+        int slot = NextFrame(3000);
+        CHECK(slot >= 0);
+        if (slot < 0) break;
+        CheckFrame(slot, static_cast<uint8_t>(40 * k), pose, t, k);
+        g_server.ReleaseFrame(slot);
+    }
+
+    // vblank events.
+    auto registerDisplayEvent = DProc<PFN_vkRegisterDisplayEventEXT>(gpu.device, "vkRegisterDisplayEventEXT");
+    auto counter = DProc<PFN_vkGetSwapchainCounterEXT>(gpu.device, "vkGetSwapchainCounterEXT");
+    auto power = DProc<PFN_vkDisplayPowerControlEXT>(gpu.device, "vkDisplayPowerControlEXT");
+    VkDisplayPowerInfoEXT pw{VK_STRUCTURE_TYPE_DISPLAY_POWER_INFO_EXT};
+    pw.powerState = VK_DISPLAY_POWER_STATE_ON_EXT;
+    VK(power(gpu.device, display, &pw));
+    uint64_t c0 = 0, c1 = 0;
+    VK(counter(gpu.device, swapchain, VK_SURFACE_COUNTER_VBLANK_BIT_EXT, &c0));
+    for (int i = 0; i < 5; i++) {
+        VkDisplayEventInfoEXT ei{VK_STRUCTURE_TYPE_DISPLAY_EVENT_INFO_EXT};
+        ei.displayEvent = VK_DISPLAY_EVENT_TYPE_FIRST_PIXEL_OUT_EXT;
+        VkFence vblank;
+        VK(registerDisplayEvent(gpu.device, display, &ei, nullptr, &vblank));
+        const int64_t start = s2q::NowNs();
+        VK(vkWaitForFences(gpu.device, 1, &vblank, VK_TRUE, 1000000000ull));
+        const int64_t waited = s2q::NowNs() - start;
+        CHECK(vkGetFenceStatus(gpu.device, vblank) == VK_SUCCESS);
+        CHECK(waited <= 13000000);  // at most one 90 Hz period, plus slack
+        vkDestroyFence(gpu.device, vblank, nullptr);
+    }
+    VK(counter(gpu.device, swapchain, VK_SURFACE_COUNTER_VBLANK_BIT_EXT, &c1));
+    printf("vblank counter: %llu -> %llu\n", static_cast<unsigned long long>(c0), static_cast<unsigned long long>(c1));
+    CHECK(c1 >= c0 + 3);
+    // A real fence still works alongside.
+    VK(vkResetFences(gpu.device, 1, &gpu.fence));
+    VK(vkQueueSubmit(gpu.queue, 0, nullptr, gpu.fence));
+    VK(vkWaitForFences(gpu.device, 1, &gpu.fence, VK_TRUE, 1000000000ull));
+
+    vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
+    gpu.Destroy();
+    vkDestroySurfaceKHR(instance, surface, nullptr);
+    vkDestroyInstance(instance, nullptr);
+}
+
+// ------------------------------------------------------------- window mode
+
+void TestWindowMode() {
+    printf("== window mode\n");
+    VkInstance instance = MakeInstance({VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME});
+    VkPhysicalDevice pd = FirstDevice(instance);
+    auto createHeadless = Proc<PFN_vkCreateHeadlessSurfaceEXT>(instance, "vkCreateHeadlessSurfaceEXT");
+    VkHeadlessSurfaceCreateInfoEXT hi{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+    VkSurfaceKHR surface;
+    VK(createHeadless(instance, &hi, nullptr, &surface));
+    Gpu gpu;
+    gpu.Init(pd, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
+
+    // Drain anything left over.
+    for (int s; (s = g_server.AcquireLatestFrame()) >= 0;) g_server.ReleaseFrame(s);
+
+    // A window the size of the headset: captured.
+    std::vector<VkImage> images;
+    VkSwapchainKHR swapchain = MakeSwapchain(gpu.device, surface, VK_FORMAT_R8G8B8A8_UNORM, kW, kH, &images);
+    const s2q_pose pose = Pose(0.7f, 1.6f);
+    const int64_t t = s2q::NowNs() + 7000000;
+    Publish(pose, t);
+    gpu.DrawAndPresent(swapchain, images, kW, kH, false, 99);
+    int slot = NextFrame(3000);
+    CHECK(slot >= 0);
+    if (slot >= 0) {
+        const uint64_t index = g_server.FrameSlot(slot)->frame_index;
+        CheckFrame(slot, 99, pose, t, index);
+        g_server.ReleaseFrame(slot);
+    }
+    vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
+
+    // Any other size (a desktop mirror window): left alone.
+    swapchain = MakeSwapchain(gpu.device, surface, VK_FORMAT_R8G8B8A8_UNORM, 96, 96, &images);
+    gpu.DrawAndPresent(swapchain, images, 96, 96, false, 7);
+    CHECK(NextFrame(300) < 0);
+    vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
+
+    gpu.Destroy();
+    vkDestroySurfaceKHR(instance, surface, nullptr);
+    vkDestroyInstance(instance, nullptr);
+}
+
+// ---------------------------------------------------------------- inactive
+
+void TestInactive() {
+    printf("== inactive in other processes\n");
+    setenv("S2Q_CAPTURE_PROCESS", "vrcompositor", 1);
+    VkInstance instance = MakeInstance({VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME});
+    VkPhysicalDevice pd = FirstDevice(instance);
+    auto getDisplays = Proc<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(instance, "vkGetPhysicalDeviceDisplayPropertiesKHR");
+    uint32_t n = 0;
+    VkResult r = getDisplays(pd, &n, nullptr);
+    std::vector<VkDisplayPropertiesKHR> props(n);
+    if (n) r = getDisplays(pd, &n, props.data());
+    bool ours = false;
+    for (auto &p : props) ours |= p.displayName && strstr(p.displayName, "Steam2Quest");
+    printf("displays without the layer: %u (result %d)\n", n, int(r));
+    CHECK(!ours);
+    vkDestroyInstance(instance, nullptr);
+}
+
+}  // namespace
+
+int main() {
+    char dir[] = "/tmp/s2q-capture-XXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    const std::string sock = std::string(dir) + "/bridge.sock";
+    std::string log = std::string(dir) + "/capture.log";
+
+    s2q::ServerConfig cfg;
+    cfg.socket_path = sock;
+    cfg.display.eye_width = kEyeW;
+    cfg.display.eye_height = kEyeH;
+    cfg.display.refresh_hz = 90.0f;
+    cfg.display.ipd_m = 0.063f;
+    cfg.frame_slots = 3;
+    std::string err;
+    if (!g_server.Start(cfg, &err)) {
+        fprintf(stderr, "bridge server: %s\n", err.c_str());
+        return 1;
+    }
+    Publish(Pose(0, 1.6f), s2q::NowNs());
+
+    setenv("S2Q_BRIDGE_SOCKET", sock.c_str(), 1);
+    setenv("S2Q_CAPTURE_PROCESS", "*", 1);
+    setenv("S2Q_CAPTURE_LOG", log.c_str(), 1);
+    if (!HasLayer()) {
+        fprintf(stderr, "VK_LAYER_S2Q_capture is not installed (run this test through ctest)\n");
+        return 1;
+    }
+
+    TestDirectMode();
+    TestWindowMode();
+    TestInactive();
+
+    g_server.Stop();
+    printf("----- layer log -----\n");
+    if (FILE *f = fopen(log.c_str(), "r")) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) fputs(line, stdout);
+        fclose(f);
+    }
+    unlink(log.c_str());
+    rmdir(dir);
+    if (g_failures) {
+        fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    printf("all capture layer checks passed\n");
+    return 0;
+}

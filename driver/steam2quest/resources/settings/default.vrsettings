@@ -2,6 +2,7 @@
   "driver_steam2quest": {
     "enable": true,
     "socketPath": "",
+    "displayMode": "direct",
     "controllerType": "oculus_touch",
     "renderModelLeft": "oculus_quest2_controller_left",
     "renderModelRight": "oculus_quest2_controller_right",
