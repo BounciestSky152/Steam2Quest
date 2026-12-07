@@ -81,7 +81,7 @@ not affiliated with Valve or Meta.
 | PRoot | Built with the NDK in CI. On Linux it runs the real session script in a test rootfs as `steamos` (uid 1000), reaches the bridge, and neutralizes the health check |
 | Capture layer | Tested on Mesa's lavapipe against a real bridge: virtual display, frames checked pixel by pixel with their head poses, vblank timing, window capture. Also under ASan/UBSan |
 | Turnip | Built for aarch64 with KGSL in CI. Never run on an Adreno GPU |
-| Quest app | Builds in CI. The emulator test installs a bundle through the app and runs PRoot under SELinux. Not yet run on a headset |
+| Quest app | Builds in CI. On an Android 12 emulator (x86_64, SELinux enforcing) the app installs an `s2q-image` bundle and runs the session script under PRoot as `steamos`, and a self-test inside the guest passes. Not yet run on a headset |
 
 ## License
 
