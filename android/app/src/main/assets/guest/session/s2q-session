@@ -143,18 +143,22 @@ drivers.append(driver)
 paths["external_drivers"] = drivers
 paths.setdefault("version", 1)
 paths.setdefault("jsonid", "vrpathreg")
-config_dirs = paths.get("config") or [os.path.join(home, ".local", "share", "Steam", "config")]
+# The Frame keeps SteamVR's settings in ~/.config/openvr/config.
+frame_config = os.path.join(home, ".config", "openvr", "config")
+config_dirs = paths.get("config") or [frame_config]
 paths["config"] = config_dirs
 save(paths_file, paths)
 
-settings_file = os.path.join(config_dirs[0], "steamvr.vrsettings")
-settings = load(settings_file, {})
-sv = settings.setdefault("steamvr", {})
-sv["forcedDriver"] = "steam2quest"
-sv["activateMultipleDrivers"] = False
-sv["requireHmd"] = True
-save(settings_file, settings)
-print("[s2q-session] registered driver %s; forcedDriver set in %s" % (driver, settings_file))
+for config_dir in dict.fromkeys(config_dirs + [frame_config]):
+    settings_file = os.path.join(config_dir, "steamvr.vrsettings")
+    settings = load(settings_file, {})
+    sv = settings.setdefault("steamvr", {})
+    sv["forcedDriver"] = "steam2quest"
+    sv["activateMultipleDrivers"] = False
+    sv["requireHmd"] = True
+    save(settings_file, settings)
+    print("[s2q-session] forcedDriver=steam2quest in %s" % settings_file)
+print("[s2q-session] registered driver %s" % driver)
 PY
 else
     log "driver: $DRIVER_DIR missing or no python3; SteamVR will not see the headset"

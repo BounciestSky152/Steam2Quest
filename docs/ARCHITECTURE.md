@@ -1,0 +1,204 @@
+# Architecture
+
+Steam2Quest runs the Steam Frame's userland on a Quest 3 without root. The
+Frame and the Quest 3 share a lot: both are Snapdragon XR headsets with
+Adreno GPUs and aarch64 CPUs, both have inside-out tracking and two tracked
+controllers. What differs is everything below the userland. This document
+covers how each part of the Frame's stack is mapped onto what Horizon OS lets
+an app do.
+
+Facts about the Frame image here come from the image itself, through the
+tests in `tools/s2q-image`, and from the unofficial
+[frame-control](https://github.com/saphid/frame-control) notes
+([recovery and images](https://github.com/saphid/frame-control/blob/main/docs/recovery-and-images.md),
+[how the Frame works](https://github.com/saphid/frame-control/blob/main/docs/how-the-frame-works.md)).
+Those notes describe a 0.3.0 image: kernel 6.18, glibc 2.39, Python 3.12,
+SteamVR in `/opt/steamvr`, and gamescope running as an OpenVR backend.
+
+## The mapping
+
+| On the Steam Frame | On the Quest with Steam2Quest |
+|---|---|
+| Frame kernel (6.18) with msm DRM, systemd, cgroups, namespaces | The Quest's Android kernel. An app gets none of those. The guest runs under **PRoot**, which uses ptrace to translate paths and fake uid 1000 |
+| Read-only btrfs `rootfs-A`, A/B slots | The tree is extracted once into app storage, writable (`runtime/rootfs`). `/home/steamos` and `/tmp` are separate bind-mounted directories |
+| systemd user session | `s2q-session`, a bash script in the overlay (`/opt/steam2quest/session`). It sets up XDG dirs and a D-Bus session bus, registers the driver, then starts SteamVR and Steam. It logs the image's own unit `ExecStart=` lines so the real session can be mirrored |
+| Adreno 750 through **msm DRM**; Mesa Turnip + Zink | The Quest's Adreno 740 is reached through **KGSL** (`/dev/kgsl-3d0`), the interface Qualcomm's Android driver uses. The Frame's Mesa can't use KGSL, so a Turnip build with the KGSL backend is dropped in at `/opt/steam2quest/mesa` (see [GPU](#gpu)) |
+| Frame panels driven by `vrcompositor` in direct mode | No display for the guest. `vrcompositor`'s output is captured by a Vulkan layer and shown in the app's OpenXR projection layer (see [Frames](#frames)) |
+| Frame tracking driver | `driver_steam2quest`: head pose from OpenXR's `VIEW` space in `STAGE` space, forwarded over the [bridge](#the-bridge) |
+| Frame controllers | Touch controllers, reported as `controller_type` `oculus_touch` so the Touch bindings games already ship apply |
+| `steamvr-health-check`, `steam-health-check --repair-now` | **Disabled.** After three failed SteamVR starts these delete `~/.local/share/Steam`. They are bind-mounted over with a no-op (`ProotCommand.NEUTRALIZED`) |
+| Lepton (Android 11 in a podman container) | Not needed: the Quest already runs Android apps |
+| NetworkManager, systemd-resolved | Android owns the network. The app writes `/etc/resolv.conf` from Android's DNS servers before each start |
+| PipeWire to the Frame's speakers | Not done yet ([roadmap](ROADMAP.md)) |
+| Frame kernel modules, firmware, `/boot` | Left out of the bundle by default |
+
+## Processes
+
+```
+app process (uid u0_aXX)
+├─ MainActivity               2D panel: install, start/stop, session log
+├─ ImmersiveActivity          NativeActivity → libs2q_xr.so
+│   ├─ OpenXR session         GLES, STAGE space, 90 Hz when offered
+│   └─ BridgeServer           files/bridge/bridge.sock + memfd region
+└─ SessionService             foreground service, wake lock
+    └─ libproot.so            (from nativeLibraryDir)
+        └─ /usr/bin/env -i … /bin/bash /opt/steam2quest/session/s2q-session
+            ├─ dbus-daemon --session
+            ├─ /opt/steamvr/bin/vrstartup.sh → vrserver (loads driver_steam2quest)
+            │                                  vrcompositor (loads capture layer)
+            └─ gamescope --backend openvr -- steam -gamepadui …
+```
+
+Android 10 and newer won't `exec()` files in app storage for apps targeting
+API 29+. So PRoot ships as `lib/arm64-v8a/libproot.so` and
+`libproot-loader.so`, which Android extracts to `nativeLibraryDir`
+(`useLegacyPackaging = true`). That is the only place an app may exec from.
+Guest programs are never exec'd directly: PRoot's loader maps them.
+
+Android 12 and newer can kill an app's child processes (the "phantom process"
+limit). A full Steam session runs dozens of them. See
+[BUILDING.md](BUILDING.md#headset-setup) for the `adb` settings that lift
+the limit. DroidDeck documents the same requirement.
+
+### Storage layout
+
+`RuntimeLayout` (in `android/core`) defines it:
+
+| App storage (`filesDir/…`) | Guest path |
+|---|---|
+| `runtime/rootfs` | `/` |
+| `home` | `/home/steamos` |
+| `tmp` | `/tmp` |
+| `shm` | `/dev/shm` |
+| `run-user` | `/run/user/1000` (mode 0700) |
+| `bridge` | `/run/steam2quest` |
+| `overlay` | `/opt/steam2quest` (session script, no-op, driver, optional Mesa/layer) |
+| `etc/resolv.conf` | `/etc/resolv.conf` |
+| `logs/session.log` | not visible; PRoot's stdout and stderr |
+
+Installing unpacks into `runtime/rootfs.partial`, then swaps it in with a
+rename, so an interrupted install never leaves a half-written runtime. Hard
+links fall back to copies, because Android app storage refuses them. Paths
+that would escape the tree are refused.
+
+## The bridge
+
+`bridge/include/s2q/bridge.h` is the whole protocol. Both ends are aarch64
+LP64: bionic on the host, glibc in the guest.
+
+- The app listens on a `SOCK_SEQPACKET` Unix socket in its own storage. PRoot
+  makes it visible in the guest at `/run/steam2quest/bridge.sock`. The server
+  accepts only peers with its own uid (`SO_PEERCRED`). The guest runs as the
+  app's uid, and only pretends to be 1000.
+- On connect the server sends `HELLO` with a **memfd** attached (`SCM_RIGHTS`).
+  Both sides map it. It holds:
+  - host state, display description and tracking, each under a seqlock
+    (written by the host);
+  - a single-producer single-consumer haptics ring (written by the driver);
+  - up to four frame slots for pixels, with a FREE → WRITING → READY →
+    READING state machine, written by the capture layer.
+- Messages after that are only wake-ups (`TRACKING`, `DISPLAY`, `HAPTIC`,
+  `FRAME_READY`, `STATE`). The data is always in shared memory.
+- All times are `CLOCK_MONOTONIC` nanoseconds. That clock is shared because
+  PRoot guests use the host kernel. The app converts `XrTime` with
+  `XR_KHR_convert_timespec_time`.
+- Everything the guest writes is untrusted. The host uses its own frame
+  offsets, copies slot metadata once, and rejects non-finite or
+  non-normalized poses.
+
+`s2q-bridge-sim` plays the host side on a Linux PC with synthetic motion, so
+the driver can be developed without a headset.
+
+## Tracking and input
+
+The app locates `VIEW`, both grip spaces and both aim spaces in `STAGE` (or
+`LOCAL` when there's no boundary) at the frame's predicted display time. It
+publishes them with velocities, sync'd action states and the time they
+describe. The driver turns each into a `DriverPose_t`:
+
+- OpenXR and OpenVR use the same axes (right-handed, +Y up, −Z forward), so
+  positions pass straight through. Quaternions are reordered from x,y,z,w.
+- OpenXR angular velocity is in the base space. OpenVR wants it in the
+  device frame, so it is rotated by the inverse orientation.
+- `poseTimeOffset` comes from the difference between the pose time and now,
+  so SteamVR's own prediction lines up.
+- Poses go invalid when the app stops sending (500 ms) or disconnects.
+
+Touch controls map to the `oculus_touch` input profile: A/B/X/Y click and
+touch, trigger value/touch/click, grip value/click, thumbstick
+x/y/click/touch, thumbrest touch, and haptics. The left menu button is
+SteamVR's system button. Horizon OS keeps the right Meta button.
+
+## GPU
+
+The Frame's Mesa talks to the Adreno through the upstream msm DRM driver. The
+Quest kernel exposes Qualcomm's KGSL instead, which an app can open for GPU
+work. Turnip, Mesa's Vulkan driver for Adreno, supports KGSL as a build-time
+backend (`-Dfreedreno-kmds=kgsl`). Projects that run desktop Linux on Android
+phones use the same approach.
+
+The plan:
+
+- Build Mesa for the guest's glibc and LLVM (in a SteamOS/Arch aarch64
+  container), with Turnip on KGSL plus Zink, so OpenGL is layered on Vulkan
+  the way the Frame already does it.
+- Drop it into `overlay/mesa`. `s2q-session` points `VK_ICD_FILENAMES` and
+  `LIBGL_DRIVERS_PATH` at it and sets `MESA_LOADER_DRIVER_OVERRIDE=zink`.
+- Adreno 740 (Quest 3) vs 750 (Frame): Turnip supports both. Pipeline caches
+  from the Frame won't be reused, which is expected.
+
+The app's own OpenXR rendering uses Qualcomm's GLES driver as normal. The two
+drivers share the GPU through the kernel the same way two Android apps do.
+
+## Frames
+
+This part is **not written yet**. It is the main missing piece.
+
+On Linux, `vrcompositor` drives the headset in **direct mode**. It looks for a
+display whose EDID matches the HMD (`VK_KHR_display`,
+`VK_EXT_acquire_drm_display`) and presents its final, distorted eye images
+there. The guest has no such display. A Vulkan layer loaded into
+`vrcompositor` will stand in for it, the way ALVR's Linux layer does:
+
+1. **Fake the display.** Answer `vkGetPhysicalDeviceDisplayPropertiesKHR` and
+   friends with one display named after the HMD's EDID (`S2Q`/`0x5133`; the
+   driver reports `IsDisplayOnDesktop = false` and
+   `IsDisplayRealDisplay = true`). Let `vrcompositor` "acquire" it and create a
+   display-plane surface.
+2. **Own the swapchain.** Create the swapchain images as ordinary images
+   inside the layer.
+3. **Capture on present.** In `vkQueuePresentKHR`, copy the presented image
+   into a free bridge frame slot: RGBA8 sRGB, both eyes side by side, rows top
+   to bottom. Record the head pose the frame was rendered for, from
+   `vrcompositor`'s pose for that frame, then mark the slot READY and send
+   `FRAME_READY`.
+4. **Pace.** Block present against the host's cadence (`xrWaitFrame`) so
+   `vrcompositor`'s vsync estimate follows the Quest's display.
+
+The driver reports identity distortion, so `vrcompositor` output is the
+undistorted eye images. The Quest compositor then does the lens correction.
+
+**On the host**, already written (`xr_main.cpp`): each frame the app takes the
+newest READY slot, uploads it to a staging texture, and blits it into a
+double-wide OpenXR swapchain with Y flipped. It submits a projection layer
+whose views are posed at the **frame's** head pose composed with the eye
+offsets, not the current one. The Quest compositor's timewarp then corrects
+for head motion since SteamVR rendered. When no new frame has arrived it
+resubmits the last one. Before the first frame it shows a dark backdrop.
+
+**Cost.** At the Quest 3's recommended size, about 2 × 1680 × 1760 RGBA, a
+frame is about 23 MB. 90 Hz through a CPU copy and a texture upload is about
+2 GB/s each way. That is fine for bring-up but not for play. The
+[roadmap](ROADMAP.md) replaces it with shared GPU buffers: an
+`AHardwareBuffer` allocated by the app, passed to the guest as a dma-buf, and
+imported by Turnip-KGSL, with GPU fences instead of slot states.
+
+## Legal and safety notes
+
+- No Valve files are in this repository, the APK, or CI artifacts. The SteamVR
+  driver and protocol are original. `openvr_driver.h` is Valve's
+  BSD-licensed header.
+- The bundle stays in the app's private storage. The bridge accepts only the
+  app's own uid.
+- Steam's install is protected from the Frame's "repair" tools, as described
+  above.

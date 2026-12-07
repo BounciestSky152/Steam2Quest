@@ -48,7 +48,8 @@ steam2quest/
 ```
 
 The `.so` exports only `HmdDriverFactory`. It links libstdc++ statically and
-needs glibc 2.38 or newer; the Frame image ships 2.39.
+needs glibc 2.38 or newer. Check the guest with `ldd --version` if SteamVR
+logs that it failed to load the driver.
 
 ## Tests
 
