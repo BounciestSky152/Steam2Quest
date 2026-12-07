@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="app_name">Steam2Quest</string>
+    <string name="tagline">Runs the Steam Frame\'s SteamOS userland on this headset, from a recovery image you supply.</string>
+
+    <string name="install">Install runtime…</string>
+    <string name="reinstall">Reinstall…</string>
+    <string name="cancel">Cancel</string>
+    <string name="start">Start</string>
+    <string name="start_guest_only">Start (no headset view)</string>
+    <string name="stop">Stop</string>
+
+    <string name="status_not_installed">No runtime installed. Build a bundle from your Steam Frame recovery image with tools/s2q-image, copy it to the headset, then tap Install.</string>
+    <string name="status_installed">Installed: %1$s</string>
+    <string name="status_installing">Installing…</string>
+    <string name="status_cancelled">Installation cancelled.</string>
+    <string name="status_install_failed">Installation failed: %1$s</string>
+    <string name="status_error">Last session error: %1$s</string>
+    <string name="log_empty">(no session log yet)</string>
+
+    <string name="error_not_installed">No runtime is installed.</string>
+    <string name="error_no_proot">This build has no PRoot (libproot.so). See docs/BUILDING.md.</string>
+
+    <string name="notification_channel">Session</string>
+    <string name="notification_title">Steam2Quest is running</string>
+    <string name="notification_text">The Steam Frame userland is running in the background.</string>
+</resources>

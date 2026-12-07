@@ -1,0 +1,4 @@
+#!/bin/sh
+# Steam2Quest: stands in for SteamOS tools that would "repair" (delete) the
+# Steam install when SteamVR fails to start. The app supervises the session.
+exit 0

@@ -1,0 +1,198 @@
+#!/bin/bash
+# Steam2Quest guest session: runs inside the Steam Frame userland under PRoot,
+# as the steamos user, started by the Android app (GuestSession.kt).
+#
+# There is no systemd here. This script does the parts of the Frame's session
+# startup that matter for SteamVR + Steam, then supervises them.
+#
+# Override anything in ~/.config/steam2quest/session.conf (sourced below), e.g.
+#   S2Q_STEAMVR=/path/to/SteamVR
+#   S2Q_SESSION_CMD="steam -gamepadui"
+#   S2Q_SKIP_STEAMVR=1
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -u
+
+S2Q="${S2Q_OVERLAY:-/opt/steam2quest}"
+BRIDGE="${S2Q_BRIDGE_SOCKET:-/run/steam2quest/bridge.sock}"
+DRIVER_DIR="$S2Q/driver/steam2quest"
+CONF="$HOME/.config/steam2quest/session.conf"
+
+log() { printf '[s2q-session %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+pids=()
+cleanup() {
+    log "stopping"
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
+    sleep 1
+    for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null; done
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT HUP
+
+# --------------------------------------------------------------- environment
+log "guest: $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown} (${VARIANT_ID:-?} ${BUILD_ID:-${VERSION_ID:-?}})")"
+log "kernel: $(uname -srm)"
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+mkdir -p "$HOME/.config" "$HOME/.local/share" "$HOME/.cache"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
+export XDG_SESSION_TYPE=tty XDG_CURRENT_DESKTOP=gamescope
+
+if [ -f "$CONF" ]; then
+    log "loading $CONF"
+    # shellcheck disable=SC1090
+    . "$CONF"
+fi
+
+# ----------------------------------------------------------------------- GPU
+# Horizon OS exposes the Adreno GPU through KGSL, not the msm DRM driver the
+# Frame's own Mesa expects. A Turnip build with KGSL support can be dropped in
+# at $S2Q/mesa (or ~/.local/share/steam2quest/mesa); see docs/ARCHITECTURE.md.
+if [ -e /dev/kgsl-3d0 ]; then
+    log "GPU: /dev/kgsl-3d0 present"
+else
+    log "GPU: no /dev/kgsl-3d0; Vulkan will not work"
+fi
+for mesa in "${S2Q_MESA:-}" "$HOME/.local/share/steam2quest/mesa" "$S2Q/mesa"; do
+    [ -n "$mesa" ] && [ -d "$mesa" ] || continue
+    icd=$(ls "$mesa"/share/vulkan/icd.d/freedreno_icd*.json 2>/dev/null | head -n1)
+    if [ -n "$icd" ]; then
+        log "GPU: using Turnip from $mesa"
+        export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd"
+        export LD_LIBRARY_PATH="$mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export LIBGL_DRIVERS_PATH="$mesa/lib/dri" MESA_LOADER_DRIVER_OVERRIDE=zink
+        export TU_DEBUG="${TU_DEBUG:-noconform}"
+        break
+    fi
+done
+
+# Frame capture layer for vrcompositor (see docs/ARCHITECTURE.md#frames).
+if ls "$S2Q"/layer/*.json >/dev/null 2>&1; then
+    export VK_ADD_LAYER_PATH="$S2Q/layer${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+    export S2Q_CAPTURE=1
+    log "compositor capture layer: $S2Q/layer"
+fi
+
+# ------------------------------------------------------------------- D-Bus
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null; then
+    addr="unix:path=$XDG_RUNTIME_DIR/bus"
+    rm -f "$XDG_RUNTIME_DIR/bus"
+    dbus-daemon --session --address="$addr" --nofork --nopidfile --syslog-only &
+    pids+=($!)
+    export DBUS_SESSION_BUS_ADDRESS="$addr"
+    log "session bus: $addr"
+fi
+
+# ------------------------------------------------------------------- bridge
+log "waiting for the headset bridge at $BRIDGE"
+for _ in $(seq 1 600); do
+    [ -S "$BRIDGE" ] && break
+    sleep 0.5
+done
+if [ -S "$BRIDGE" ]; then
+    log "bridge is up"
+else
+    log "no bridge after 5 minutes (is the immersive view open?); continuing"
+fi
+
+# ------------------------------------------------------- SteamVR registration
+find_steamvr() {
+    local d
+    for d in "${S2Q_STEAMVR:-}" /opt/steamvr /usr/lib/steamvr /usr/share/steamvr \
+             "$HOME/.local/share/Steam/steamapps/common/SteamVR" \
+             "$HOME/.steam/steam/steamapps/common/SteamVR"; do
+        [ -n "$d" ] && [ -d "$d/bin" ] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+STEAMVR=$(find_steamvr) || STEAMVR=""
+if [ -n "$STEAMVR" ]; then
+    log "SteamVR: $STEAMVR"
+else
+    log "SteamVR: not found yet (Steam may install it on first run)"
+fi
+
+if [ -f "$DRIVER_DIR/driver.vrdrivermanifest" ] && command -v python3 >/dev/null; then
+    python3 - "$DRIVER_DIR" <<'PY'
+import json, os, sys
+
+driver = sys.argv[1]
+home = os.path.expanduser("~")
+paths_file = os.path.join(home, ".config", "openvr", "openvrpaths.vrpath")
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".s2q"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=3)
+    os.replace(tmp, path)
+
+paths = load(paths_file, {})
+drivers = [d for d in paths.get("external_drivers") or [] if os.path.basename(d.rstrip("/")) != "steam2quest"]
+drivers.append(driver)
+paths["external_drivers"] = drivers
+paths.setdefault("version", 1)
+paths.setdefault("jsonid", "vrpathreg")
+config_dirs = paths.get("config") or [os.path.join(home, ".local", "share", "Steam", "config")]
+paths["config"] = config_dirs
+save(paths_file, paths)
+
+settings_file = os.path.join(config_dirs[0], "steamvr.vrsettings")
+settings = load(settings_file, {})
+sv = settings.setdefault("steamvr", {})
+sv["forcedDriver"] = "steam2quest"
+sv["activateMultipleDrivers"] = False
+sv["requireHmd"] = True
+save(settings_file, settings)
+print("[s2q-session] registered driver %s; forcedDriver set in %s" % (driver, settings_file))
+PY
+else
+    log "driver: $DRIVER_DIR missing or no python3; SteamVR will not see the headset"
+fi
+
+# -------------------------------------------------------- what the Frame runs
+# Log the image's own session units so their commands can be mirrored here.
+for d in /usr/lib/systemd/user /etc/systemd/user; do
+    [ -d "$d" ] || continue
+    grep -H '^ExecStart=' "$d"/*.service 2>/dev/null \
+        | grep -Ei 'steam|vr|gamescope|deckard' | sed 's/^/[unit] /' | head -n 40
+done
+
+# ------------------------------------------------------------------- session
+if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ] && [ -x "$STEAMVR/bin/vrstartup.sh" ]; then
+    log "starting SteamVR"
+    "$STEAMVR/bin/vrstartup.sh" &
+    pids+=($!)
+    sleep 3
+fi
+
+if [ -n "${S2Q_SESSION_CMD:-}" ]; then
+    session=(bash -c "$S2Q_SESSION_CMD")
+elif command -v gamescope >/dev/null && command -v steam >/dev/null; then
+    session=(gamescope --backend openvr -- steam -steamos3 -steampal -steamdeck -gamepadui)
+elif command -v steam >/dev/null; then
+    session=(steam -gamepadui)
+else
+    session=()
+fi
+
+if [ "${#session[@]}" -gt 0 ]; then
+    log "starting: ${session[*]}"
+    "${session[@]}" &
+    pids+=($!)
+    wait "${pids[-1]}"
+    log "session command exited with status $?"
+else
+    log "nothing to start (no steam binary found); idling so the log stays readable"
+    while sleep 3600; do :; done
+fi

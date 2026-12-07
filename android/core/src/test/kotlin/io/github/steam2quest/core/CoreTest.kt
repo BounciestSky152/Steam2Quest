@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package io.github.steam2quest.core
+
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.util.zip.GZIPOutputStream
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class CoreTest {
+    private lateinit var tmp: Path
+    private lateinit var layout: RuntimeLayout
+
+    @Before
+    fun setUp() {
+        tmp = Files.createTempDirectory("s2q-core-test")
+        layout = RuntimeLayout(tmp.resolve("files"), tmp.resolve("lib"), tmp.resolve("cache"))
+    }
+
+    @After
+    fun tearDown() = deleteTree(tmp)
+
+    private fun fixture(): ByteArray =
+        javaClass.getResourceAsStream("/fixture-bundle.tar.gz")!!.use { it.readBytes() }
+
+    private fun manifestJson(arch: String = "aarch64", bytes: Long = 100, format: String = "steam2quest-runtime") =
+        """{"format":"$format","format_version":1,"arch":"$arch","rootfs_bytes":$bytes,
+           "description":"SteamOS, 0.3.0, variant vr","os_release":{"ID":"steamos","VARIANT_ID":"vr"}}"""
+
+    private fun gzip(b: ByteArray): ByteArray {
+        val bo = ByteArrayOutputStream()
+        GZIPOutputStream(bo).use { it.write(b) }
+        return bo.toByteArray()
+    }
+
+    // -- the real s2q-image output -------------------------------------------
+
+    @Test
+    fun extractsBundleWrittenByS2qImage() {
+        val dest = tmp.resolve("out")
+        var manifest: String? = null
+        val stats = TarExtractor().extract(RuntimeInstaller.openTar(ByteArrayInputStream(fixture())), dest,
+            onPreamble = { name, data -> if (name == "manifest.json") manifest = String(data) })
+
+        assertNotNull(manifest)
+        assertEquals("aarch64", BundleManifest.parse(manifest!!).arch)
+        val bash = dest.resolve("usr/bin/bash")
+        assertTrue(Files.isRegularFile(bash))
+        assertTrue(PosixFilePermission.OWNER_EXECUTE in Files.getPosixFilePermissions(bash))
+        assertTrue(PosixFilePermission.OTHERS_EXECUTE in Files.getPosixFilePermissions(bash))
+        assertEquals("../usr/lib/os-release", Files.readSymbolicLink(dest.resolve("etc/os-release")).toString())
+        assertEquals("usr/bin", Files.readSymbolicLink(dest.resolve("bin")).toString())
+        assertEquals("/usr/lib/os-release", Files.readSymbolicLink(dest.resolve("usr/share/abs-link")).toString())
+        assertTrue(Files.isRegularFile(dest.resolve("opt/steamvr/bin/linuxarm64/vrserver.hardlink")))
+        assertEquals(1, stats.hardlinks)
+        // PAX long names and UTF-8 names.
+        val deep = Files.walk(dest).filter { it.fileName.toString().startsWith("file-with-a-long-name") }
+            .findFirst().get()
+        assertEquals("deep\n", String(Files.readAllBytes(deep)))
+        assertTrue(Files.isRegularFile(dest.resolve("usr/share/café.txt")))
+        // Trimmed by s2q-image: directory kept, contents gone.
+        assertTrue(Files.isDirectory(dest.resolve("usr/lib/firmware")))
+        assertFalse(Files.exists(dest.resolve("usr/lib/firmware/qcom")))
+        assertEquals(0, stats.skipped)
+    }
+
+    @Test
+    fun installsAndReplacesRuntime() {
+        val installer = RuntimeInstaller(layout)
+        assertFalse(layout.isInstalled)
+        val m = installer.readManifest { ByteArrayInputStream(fixture()) }
+        assertEquals("vr", m.variantId)
+        assertEquals(0, Files.list(layout.cacheDir).count())  // scratch removed
+
+        var lastProgress = 0L
+        installer.install({ ByteArrayInputStream(fixture()) }, { Long.MAX_VALUE },
+            progress = { done, _ -> lastProgress = done })
+        assertTrue(layout.isInstalled)
+        assertTrue(lastProgress > 0)
+        assertEquals("steamos", layout.installedManifest()!!.osRelease["ID"])
+
+        // Reinstalling replaces the tree and leaves no partial/old copies.
+        Files.write(layout.rootfs.resolve("stale-file"), byteArrayOf(1))
+        installer.install({ ByteArrayInputStream(fixture()) }, { Long.MAX_VALUE })
+        assertFalse(Files.exists(layout.rootfs.resolve("stale-file")))
+        assertFalse(Files.exists(layout.rootfsPartial))
+        assertFalse(Files.exists(layout.runtimeDir.resolve("rootfs.old")))
+    }
+
+    @Test
+    fun failedInstallKeepsPreviousRuntime() {
+        val installer = RuntimeInstaller(layout)
+        installer.install({ ByteArrayInputStream(fixture()) }, { Long.MAX_VALUE })
+
+        val e = assertFailsWith<InstallException> {
+            installer.install({ ByteArrayInputStream(fixture()) }, { 1000L })
+        }
+        assertContains(e.message!!, "not enough free space")
+        assertTrue(layout.isInstalled)
+        assertFalse(Files.exists(layout.rootfsPartial))
+
+        assertFailsWith<InstallCancelled> {
+            installer.install({ ByteArrayInputStream(fixture()) }, { Long.MAX_VALUE }, cancelled = { true })
+        }
+        assertTrue(Files.isRegularFile(layout.rootfs.resolve("usr/bin/bash")))
+    }
+
+    @Test
+    fun refusesWrongBundles() {
+        val installer = RuntimeInstaller(layout)
+        val x86 = TarWriter().file("manifest.json", manifestJson(arch = "x86_64")).file("rootfs/a", "a").bytes()
+        assertContains(assertFailsWith<InstallException> {
+            installer.install({ ByteArrayInputStream(gzip(x86)) }, { Long.MAX_VALUE })
+        }.message!!, "x86_64")
+
+        val noManifest = TarWriter().file("rootfs/a", "a").bytes()
+        assertFailsWith<InstallException> {
+            installer.install({ ByteArrayInputStream(noManifest) }, { Long.MAX_VALUE })
+        }
+        assertFailsWith<InstallException> {
+            installer.readManifest { ByteArrayInputStream(noManifest) }
+        }
+        assertFalse(layout.isInstalled)
+    }
+
+    // -- hostile archives ---------------------------------------------------
+
+    @Test
+    fun refusesPathTraversal() {
+        val warnings = mutableListOf<String>()
+        val dest = tmp.resolve("out")
+        val tar = TarWriter()
+            .file("rootfs/ok", "fine")
+            .file("rootfs/../escape", "bad")
+            .file("rootfs/a/../../escape2", "bad")
+            .bytes()
+        val stats = TarExtractor(onWarning = { warnings += it })
+            .extract(ByteArrayInputStream(tar), dest)
+        assertTrue(Files.isRegularFile(dest.resolve("ok")))
+        assertFalse(Files.exists(tmp.resolve("escape")))
+        assertFalse(Files.exists(tmp.resolve("escape2")))
+        assertEquals(2, stats.skipped)
+        assertEquals(2, warnings.size)
+    }
+
+    @Test
+    fun refusesWritingThroughSymlinks() {
+        val dest = tmp.resolve("out")
+        val outside = tmp.resolve("outside")
+        Files.createDirectories(outside)
+        val tar = TarWriter()
+            .symlink("rootfs/evil", outside.toString())
+            .file("rootfs/evil/owned", "bad")
+            .symlink("rootfs/rel", "../outside")
+            .dir("rootfs/rel/sub")
+            .bytes()
+        val stats = TarExtractor().extract(ByteArrayInputStream(tar), dest)
+        assertFalse(Files.exists(outside.resolve("owned")))
+        assertFalse(Files.exists(outside.resolve("sub")))
+        assertEquals(2, stats.skipped)
+        assertTrue(Files.isSymbolicLink(dest.resolve("evil")))
+    }
+
+    @Test
+    fun replacesSymlinkWithFileInsteadOfFollowingIt() {
+        val dest = tmp.resolve("out")
+        val victim = tmp.resolve("victim")
+        Files.write(victim, "keep".toByteArray())
+        val tar = TarWriter()
+            .symlink("rootfs/x", victim.toString())
+            .file("rootfs/x", "new")
+            .bytes()
+        TarExtractor().extract(ByteArrayInputStream(tar), dest)
+        assertEquals("keep", String(Files.readAllBytes(victim)))
+        assertFalse(Files.isSymbolicLink(dest.resolve("x")))
+        assertEquals("new", String(Files.readAllBytes(dest.resolve("x"))))
+    }
+
+    @Test
+    fun handlesPaxAndMissingParents() {
+        val dest = tmp.resolve("out")
+        val long = "rootfs/" + "d".repeat(150) + "/f"
+        val tar = TarWriter()
+            .pax(mapOf("path" to long))
+            .file("ignored-short-name", "pax!")
+            .file("rootfs/no/parent/entries", "x")
+            .hardlink("rootfs/link-to-missing", "rootfs/nope")
+            .bytes()
+        val stats = TarExtractor().extract(ByteArrayInputStream(tar), dest)
+        assertEquals("pax!", String(Files.readAllBytes(dest.resolve("d".repeat(150)).resolve("f"))))
+        assertEquals("x", String(Files.readAllBytes(dest.resolve("no/parent/entries"))))
+        assertFalse(Files.exists(dest.resolve("link-to-missing"), LinkOption.NOFOLLOW_LINKS))
+        assertEquals(1, stats.skipped)
+    }
+
+    @Test
+    fun badChecksumIsAnError() {
+        val tar = TarWriter().file("rootfs/a", "a").bytes()
+        tar[0] = 'b'.code.toByte()
+        assertFailsWith<TarFormatException> {
+            TarExtractor().extract(ByteArrayInputStream(tar), tmp.resolve("out"))
+        }
+    }
+
+    @Test
+    fun parsesBase256Sizes() {
+        val b = ByteArray(12)
+        b[0] = 0x80.toByte()
+        b[11] = 0x10
+        b[10] = 0x01
+        assertEquals(0x0110L, TarExtractor.parseNumber(b, 0, 12))
+    }
+
+    // -- PRoot command line -------------------------------------------------
+
+    @Test
+    fun buildsProotCommand() {
+        Files.createDirectories(layout.rootfs.resolve("usr/share/deckard"))
+        Files.write(layout.rootfs.resolve("usr/share/deckard/steamvr-health-check"), byteArrayOf())
+        val launch = ProotCommand.build(layout, listOf("/bin/bash", "/opt/steam2quest/session/s2q-session"))
+        val a = launch.argv
+        assertEquals(layout.proot.toString(), a[0])
+        assertEquals(layout.rootfs.toString(), a[a.indexOf("-r") + 1])
+        assertEquals("1000:1000", a[a.indexOf("-i") + 1])
+        assertTrue("--kill-on-exit" in a)
+        val binds = a.indices.filter { a[it] == "-b" }.map { a[it + 1] }
+        assertTrue("/dev" in binds)
+        assertTrue("${layout.bridgeDir}:/run/steam2quest" in binds)
+        assertTrue("${layout.shm}:/dev/shm" in binds)
+        assertTrue("${layout.overlay.resolve("session/noop")}:/usr/share/deckard/steamvr-health-check" in binds)
+        assertFalse(binds.any { it.endsWith(":/usr/bin/steam-health-check") })  // not in this rootfs
+        // Guest command runs from a clean environment, after all PRoot options.
+        val envAt = a.indexOf("/usr/bin/env")
+        assertTrue(envAt > a.lastIndexOf("-b"))
+        assertEquals("-i", a[envAt + 1])
+        assertTrue("HOME=/home/steamos" in a)
+        assertTrue("S2Q_BRIDGE_SOCKET=/run/steam2quest/bridge.sock" in a)
+        assertEquals(listOf("/bin/bash", "/opt/steam2quest/session/s2q-session"), a.takeLast(2))
+        assertEquals(layout.prootLoader.toString(), launch.env["PROOT_LOADER"])
+    }
+
+    @Test
+    fun writesResolvConfAndGuestDirs() {
+        layout.prepareGuestDirs()
+        assertTrue(Files.isDirectory(layout.bridgeDir))
+        assertEquals("rwx------",
+            java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(layout.runUser)))
+        layout.writeResolvConf(listOf("192.168.1.1", "", "fd00::1"))
+        val text = String(Files.readAllBytes(layout.resolvConf))
+        assertContains(text, "nameserver 192.168.1.1\n")
+        assertContains(text, "nameserver fd00::1\n")
+        layout.writeResolvConf(emptyList())
+        assertContains(String(Files.readAllBytes(layout.resolvConf)), "nameserver 1.1.1.1")
+    }
+
+    @Test
+    fun manifestProblems() {
+        assertTrue(BundleManifest.parse(manifestJson()).problems().isEmpty())
+        assertEquals(1, BundleManifest.parse(manifestJson(format = "other")).problems().size)
+        assertNull(BundleManifest.parse("{}").variantId)
+        assertEquals(3, BundleManifest.parse("{}").problems().size)
+    }
+}

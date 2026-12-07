@@ -34,3 +34,9 @@ steamframe-*
 .idea/
 .vscode/
 *.swp
+
+# Small test fixtures made by s2q-image
+!android/core/src/test/resources/*.tar.gz
+
+# Driver copied into the APK by CI
+android/app/src/main/assets/guest/driver/steam2quest/

@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image-tool:
+    name: s2q-image (Python)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install btrfs-progs and zstd
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends btrfs-progs zstd
+      - name: Test
+        working-directory: tools/s2q-image
+        run: python -m unittest discover -s tests -v
+
+  native:
+    name: Bridge + SteamVR driver
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchains
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build g++ g++-aarch64-linux-gnu
+
+      - name: Build and test (x86-64)
+        run: |
+          cmake -S driver -B build/x86 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/x86
+          ctest --test-dir build/x86 --output-on-failure
+
+      - name: Build and test with ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          SAN="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          cmake -S driver -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="$SAN" -DCMAKE_CXX_FLAGS="$SAN" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build/asan
+          ctest --test-dir build/asan --output-on-failure
+
+      - name: Cross-build the driver for the Steam Frame userland (aarch64)
+        run: |
+          cmake -S driver -B build/arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake"
+          cmake --build build/arm64
+          so=build/arm64/steam2quest/bin/linuxarm64/driver_steam2quest.so
+          file "$so"
+          echo "Exported symbols:"
+          aarch64-linux-gnu-nm -D --defined-only "$so"
+          test "$(aarch64-linux-gnu-nm -D --defined-only "$so" | awk '$2 == "T"' | wc -l)" = 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-steam2quest-linuxarm64
+          path: build/arm64/steam2quest/
+          if-no-files-found: error
+
+  android:
+    name: Quest app
+    runs-on: ubuntu-24.04
+    needs: native
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch the aarch64 driver
+        uses: actions/download-artifact@v4
+        with:
+          name: driver-steam2quest-linuxarm64
+          path: android/app/src/main/assets/guest/driver/steam2quest
+
+      - name: Core tests
+        working-directory: android
+        run: ./gradlew --no-daemon :core:test
+
+      - name: Build APK
+        working-directory: android
+        run: ./gradlew --no-daemon :app:assembleDebug
+
+      - name: Check the APK contents
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          unzip -l "$apk" | grep -E 'lib/arm64-v8a/|assets/guest/'
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/libs2q_xr.so'
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/libopenxr_loader.so'
+          unzip -l "$apk" | grep -q 'assets/guest/driver/steam2quest/bin/linuxarm64/driver_steam2quest.so'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steam2quest-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-reports
+          path: |
+            android/app/build/reports/
+            android/core/build/reports/
+          if-no-files-found: ignore
