@@ -18,13 +18,20 @@
     <string name="status_install_failed">Installation failed: %1$s</string>
     <string name="status_error">Last session error: %1$s</string>
     <string name="log_empty">(no session log yet)</string>
+    <string name="build_info">Build %1$s, version %2$s</string>
+
+    <string name="save_report">Save report</string>
+    <string name="report_saving">Saving a report…</string>
+    <string name="report_saved">Report saved to %1$s. On your computer: adb pull "/sdcard/%1$s"</string>
+    <string name="report_failed">Could not save the report: %1$s</string>
 
     <string name="error_not_installed">No runtime is installed.</string>
     <string name="error_no_proot">This build has no PRoot (libproot.so). See docs/BUILDING.md.</string>
 
     <!-- The panel the immersive view shows until SteamVR's first frame. -->
-    <string name="panel_title">Steam2Quest</string>
-    <string name="panel_starting">Starting SteamVR and Steam. The session log follows; this panel closes when SteamVR sends its first frame.</string>
+    <string name="panel_title">Steam2Quest (build %1$s)</string>
+    <string name="panel_starting">Starting SteamVR and Steam. The session log follows; this panel closes when SteamVR sends its first frame. Hold both thumbsticks down to bring it back later.</string>
+    <string name="panel_over_steamvr">SteamVR is showing. Hold both thumbsticks down to hide this panel.</string>
     <string name="panel_ended">The session ended (status %1$d). Start it again from the Steam2Quest window.</string>
     <string name="panel_error">The session could not start: %1$s</string>
 

@@ -18,6 +18,9 @@ android {
         targetSdk = 32
         versionCode = 1
         versionName = "0.1.0"
+        // The commit a build came from (CI sets GITHUB_SHA). The app shows it
+        // and logs it with each session, so a log can be matched to its build.
+        buildConfigField("String", "COMMIT", "\"${(System.getenv("GITHUB_SHA") ?: "local").take(7)}\"")
 
         ndk {
             // The Quest is arm64. CI adds x86_64 (-Ps2q.abis=arm64-v8a,x86_64)
@@ -58,6 +61,7 @@ android {
 
     buildFeatures {
         prefab = true
+        buildConfig = true
     }
 
     packaging {

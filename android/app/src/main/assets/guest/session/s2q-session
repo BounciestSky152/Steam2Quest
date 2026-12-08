@@ -10,6 +10,8 @@
 #   S2Q_SESSION_CMD="steam -gamepadui"
 #   S2Q_SKIP_STEAMVR=1
 #   S2Q_BRIDGE_WAIT=30          (seconds to wait for the immersive view's bridge)
+#   S2Q_VRSERVER_DIRECT=1       (start vrserver --keepalive itself, not vrstartup)
+#   S2Q_DISPLAY_MODE=window     (SteamVR extended mode; default direct)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -37,6 +39,10 @@ log "kernel: $(uname -srm)"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+# Logs older than this are from earlier sessions.
+SESSION_MARK="$XDG_RUNTIME_DIR/s2q-session.start"
+touch "$SESSION_MARK"
+STEAMVR_LOGS=/var/log/steam2quest/steamvr
 mkdir -p "$HOME/.config" "$HOME/.local/share" "$HOME/.cache"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
 export XDG_SESSION_TYPE=tty XDG_CURRENT_DESKTOP=gamescope
@@ -227,10 +233,14 @@ fi
 
 if [ -f "$DRIVER_DIR/driver.vrdrivermanifest" ] && command -v python3 >/dev/null; then
     mkdir -p /var/log/steam2quest/steamvr
-    python3 - "$DRIVER_DIR" "$STEAMVR" <<'REGISTER_PY'
+    python3 - "$DRIVER_DIR" "$STEAMVR" "${S2Q_DISPLAY_MODE:-direct}" <<'REGISTER_PY'
 import json, os, sys
 
 driver, steamvr = sys.argv[1], sys.argv[2]
+display_mode = sys.argv[3] if len(sys.argv) > 3 else "direct"
+if display_mode not in ("direct", "window"):
+    print("[s2q-session] S2Q_DISPLAY_MODE=%s is neither direct nor window; using direct" % display_mode)
+    display_mode = "direct"
 home = os.path.expanduser("~")
 paths_file = os.path.join(home, ".config", "openvr", "openvrpaths.vrpath")
 
@@ -273,11 +283,16 @@ for config_dir in dict.fromkeys(config_dirs + [frame_config]):
     sv = settings.setdefault("steamvr", {})
     sv["forcedDriver"] = "steam2quest"
     sv["activateMultipleDrivers"] = False
+    # direct: vrcompositor drives a display the capture layer makes up, as on
+    # the Frame. window: extended mode, a desktop window the layer copies
+    # from; vrcompositor then needs a display server to open it.
+    settings.setdefault("driver_steam2quest", {})["displayMode"] = display_mode
     sv["requireHmd"] = True
     save(settings_file, settings)
     print("[s2q-session] forcedDriver=steam2quest in %s" % settings_file)
 print("[s2q-session] registered driver %s" % driver)
 print("[s2q-session] OpenVR runtime: %s" % (paths.get("runtime") or ["(none)"])[0])
+print("[s2q-session] SteamVR display mode: %s" % display_mode)
 REGISTER_PY
 else
     log "driver: $DRIVER_DIR missing or no python3; SteamVR will not see the headset"
@@ -355,6 +370,36 @@ else
 fi
 
 # ------------------------------------------------------------------- session
+# The last $2 lines of a log, into the session log and so onto the headset's
+# panel: a failure shows its reason where it is seen.
+show_tail() {
+    local file=$1 n=${2:-20}
+    [ -s "$file" ] || return 0
+    log "last $n lines of ${file#/var/log/steam2quest/}:"
+    tail -n "$n" "$file" | sed "s|^|[$(basename "$file")] |"
+}
+
+# The ends of SteamVR's logs from this session: those named, or all but the
+# vrclient_* ones (their lines are already in the session log).
+show_steamvr_logs() {
+    local n=$1 f name found=0
+    shift
+    for f in "$STEAMVR_LOGS"/*.txt; do
+        [ -f "$f" ] && [ "$f" -nt "$SESSION_MARK" ] || continue
+        name=${f##*/}
+        if [ $# -gt 0 ]; then
+            case " $* " in *" $name "*) ;; *) continue ;; esac
+        else
+            case $name in vrclient_*) continue ;; esac
+        fi
+        show_tail "$f" "$n"
+        found=1
+    done
+    if [ "$found" = 0 ]; then
+        log "SteamVR logs from this session: none${*:+ of $*}"
+    fi
+}
+
 # Whether a process with this name runs (PRoot's loader sets the real names).
 # A process that has exited keeps its name until it is reaped: skip those.
 running() {
@@ -427,22 +472,30 @@ start_steamvr() {
         log "SteamVR: no bin/linuxarm64/vrstartup in $STEAMVR; not starting it"
         return 1
     fi
-    log "starting SteamVR as steamvr.service does: vrstartup, then vrcmd --background --waitforquit"
-    (steamvr_tool bin/linuxarm64/vrstartup) &
+    local launcher=(bin/linuxarm64/vrstartup)
+    if [ "${S2Q_VRSERVER_DIRECT:-0}" = 1 ]; then
+        # Plan B: what vrstartup would start, started here.
+        launcher=(bin/linuxarm64/vrserver --keepalive)
+        log "starting SteamVR: ${launcher[*]} (S2Q_VRSERVER_DIRECT=1), then vrcmd --background --waitforquit"
+    else
+        log "starting SteamVR as steamvr.service does: vrstartup, then vrcmd --background --waitforquit"
+    fi
+    (steamvr_tool "${launcher[@]}") &
     pid=$!
     rc=0
     wait_for_vrserver "$pid" 60 || rc=$?
     if [ "$rc" = 1 ] && [ -x /usr/share/deckard/select_steamvr.sh ]; then
-        log "SteamVR: trying vrstartup directly"
-        (S2Q_DIRECT_STEAMVR=1 steamvr_tool bin/linuxarm64/vrstartup) &
+        log "SteamVR: trying ${launcher[0]##*/} directly"
+        (S2Q_DIRECT_STEAMVR=1 steamvr_tool "${launcher[@]}") &
         pid=$!
         rc=0
         wait_for_vrserver "$pid" 60 || rc=$?
         prefer_direct=1
     fi
-    if kill -0 "$pid" 2>/dev/null; then pids+=("$pid"); fi  # if vrstartup stays around
+    if kill -0 "$pid" 2>/dev/null; then pids+=("$pid"); fi  # if the launcher stays around
     if [ "$rc" != 0 ]; then
         log "SteamVR: vrserver did not start (see files/logs/steamvr)"
+        show_steamvr_logs 25
         return 1
     fi
     for i in $(seq 1 20); do
@@ -455,15 +508,21 @@ start_steamvr() {
         if kill -0 "$pid" 2>/dev/null; then
             pids+=("$pid")
             log "SteamVR: vrserver is answering"
+            # What vrserver said about our driver, if it logged yet.
+            if [ -f "$STEAMVR_LOGS/vrserver.txt" ] && [ "$STEAMVR_LOGS/vrserver.txt" -nt "$SESSION_MARK" ]; then
+                grep -i 'steam2quest' "$STEAMVR_LOGS/vrserver.txt" | tail -n 8 | sed 's/^/[vrserver.txt] /'
+            fi
             return 0
         fi
         if ! running vrserver; then
             log "SteamVR: vrserver stopped (see files/logs/steamvr)"
+            show_steamvr_logs 25
             return 1
         fi
         sleep 2
     done
     log "SteamVR: vrserver runs, but vrcmd could not attach to it"
+    show_steamvr_logs 25
     return 1
 }
 
@@ -528,6 +587,12 @@ if [ "${#session[@]}" -gt 0 ]; then
     pids+=($!)
     wait "${pids[-1]}"
     log "session command exited with status $?"
+    # Why the view may have stayed empty: the compositor's and server's last
+    # words, and what the capture layer saw.
+    show_steamvr_logs 15 vrserver.txt vrcompositor.txt
+    if [ -n "${S2Q_CAPTURE_LOG:-}" ] && [ "$S2Q_CAPTURE_LOG" -nt "$SESSION_MARK" ]; then
+        show_tail "$S2Q_CAPTURE_LOG" 15
+    fi
 else
     log "nothing to start (no steam binary found); idling so the log stays readable"
     while sleep 3600; do :; done

@@ -45,11 +45,13 @@ class ImmersiveActivity : NativeActivity() {
      * Draws the panel the immersive view shows until SteamVR's first frame:
      * the session's state and the newest lines of its log. The native code
      * calls this on its render thread about once a second, with room for
-     * [width] x [height] RGBA pixels, bottom row first, as GL takes them.
+     * [width] x [height] RGBA pixels, bottom row first, as GL takes them;
+     * [steamvrShowing] once SteamVR's frames are on screen (the panel then
+     * shows over them, on request).
      * The release build is not minified, so nothing strips this method.
      */
     @Suppress("unused") // called from libs2q_xr.so
-    fun drawStatus(width: Int, height: Int, out: ByteBuffer) {
+    fun drawStatus(width: Int, height: Int, out: ByteBuffer, steamvrShowing: Boolean) {
         try {
             val bmp = panel?.takeIf { it.width == width && it.height == height }
                 ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { panel = it }
@@ -60,9 +62,9 @@ class ImmersiveActivity : NativeActivity() {
             val margin = 40f
             val right = width - margin
             var y = margin - titlePaint.ascent()
-            c.drawText(getString(R.string.panel_title), margin, y, titlePaint)
+            c.drawText(getString(R.string.panel_title, BuildConfig.COMMIT), margin, y, titlePaint)
             y += titlePaint.descent() + 10f
-            for (line in wrap(note(), notePaint, right - margin)) {
+            for (line in wrap(note(steamvrShowing), notePaint, right - margin)) {
                 y -= notePaint.ascent()
                 c.drawText(line, margin, y, notePaint)
                 y += notePaint.descent()
@@ -86,12 +88,12 @@ class ImmersiveActivity : NativeActivity() {
         }
     }
 
-    private fun note(): String {
+    private fun note(steamvrShowing: Boolean): String {
         SessionService.lastError?.let { return getString(R.string.panel_error, it) }
         if (!SessionService.running) {
             SessionService.lastExitCode?.let { return getString(R.string.panel_ended, it) }
         }
-        return getString(R.string.panel_starting)
+        return getString(if (steamvrShowing) R.string.panel_over_steamvr else R.string.panel_starting)
     }
 
     /** Breaks [text] into lines no wider than [width] at word boundaries. */

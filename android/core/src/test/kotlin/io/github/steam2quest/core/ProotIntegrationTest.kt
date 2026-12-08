@@ -128,6 +128,8 @@ class ProotIntegrationTest {
         assertTrue("starting SteamVR as steamvr.service does: vrstartup, then vrcmd --background --waitforquit" in log, log)
         assertTrue("SteamVR: vrserver is running" in log, log)
         assertTrue("SteamVR: vrserver is answering" in log, log)
+        // What vrserver logged about the driver is shown in the session log (and so on the panel).
+        assertTrue("[vrserver.txt] stand-in vrserver: driver steam2quest loaded" in log, log)
     }
 
     private fun run(vararg cmd: String) {

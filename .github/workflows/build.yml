@@ -194,8 +194,18 @@ jobs:
           assert p["log"] == ["/var/log/steam2quest/steamvr"], p
           s = json.load(open(os.path.join(home, ".config/openvr/config/steamvr.vrsettings")))
           assert s["steamvr"]["forcedDriver"] == "steam2quest", s
+          assert s["driver_steam2quest"]["displayMode"] == "direct", s
           print("OpenVR registration ok")
           PYEOF
+          # S2Q_DISPLAY_MODE=window reaches the driver's settings; nonsense falls back to direct.
+          for mode in window bogus; do
+            HOME="$home" python3 "$home/reg.py" /opt/steam2quest/driver/steam2quest /opt/steamvr "$mode"
+            got=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["driver_steam2quest"]["displayMode"])' \
+              "$home/.config/openvr/config/steamvr.vrsettings")
+            want=$([ "$mode" = window ] && echo window || echo direct)
+            [ "$got" = "$want" ] || { echo "display mode $mode: got $got, want $want"; exit 1; }
+          done
+          echo "display mode switch ok"
 
       - name: Make a runtime bundle from the test rootfs with s2q-image
         run: |

@@ -43,7 +43,7 @@ class GuestSession(private val context: Context) {
         val launch = ProotCommand.build(
             layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"), guestEnv = env)
         val log = layout.sessionLog.toFile()
-        log.appendText("\n=== ${timestamp()} starting session ===\n")
+        log.appendText("\n=== ${timestamp()} starting session (build ${BuildConfig.COMMIT}) ===\n")
         val pb = ProcessBuilder(launch.argv)
             .directory(layout.base.toFile())
             .redirectErrorStream(true)

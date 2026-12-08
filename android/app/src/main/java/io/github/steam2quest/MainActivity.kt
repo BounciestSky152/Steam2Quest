@@ -2,14 +2,19 @@
 package io.github.steam2quest
 
 import android.app.Activity
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.provider.MediaStore
 import android.util.Log
 import android.view.View
 import android.widget.Button
@@ -18,10 +23,16 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.steam2quest.core.InstallCancelled
+import io.github.steam2quest.core.Report
 import io.github.steam2quest.core.RuntimeInstaller
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * The 2D panel: installs a runtime bundle made with tools/s2q-image from the
@@ -42,6 +53,7 @@ class MainActivity : Activity() {
 
     @Volatile private var installing = false
     @Volatile private var cancelInstall = false
+    @Volatile private var reportNote: String? = null
 
     private val refresher = object : Runnable {
         override fun run() {
@@ -66,6 +78,7 @@ class MainActivity : Activity() {
      * file picker, e.g.
      *   am start -n <pkg>/.MainActivity --es s2q.install test-bundle.tar.gz
      *   am start -n <pkg>/.MainActivity --ez s2q.start_guest true
+     *   am start -n <pkg>/.MainActivity --ez s2q.save_report true
      * The bundle must already be in the app's files directory.
      */
     private fun handleDebugIntent(intent: Intent?) {
@@ -82,6 +95,10 @@ class MainActivity : Activity() {
         if (intent.getBooleanExtra(EXTRA_DEBUG_START_GUEST, false)) {
             Log.i(S2q.TAG, "debug: starting the guest session")
             SessionService.start(this)
+        }
+        if (intent.getBooleanExtra(EXTRA_DEBUG_SAVE_REPORT, false)) {
+            Log.i(S2q.TAG, "debug: saving a report")
+            saveReport()
         }
     }
 
@@ -109,7 +126,12 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = getString(R.string.tagline)
             textSize = 15f
-            setPadding(0, pad / 4, 0, pad / 2)
+            setPadding(0, pad / 4, 0, 0)
+        })
+        root.addView(TextView(this).apply {
+            text = getString(R.string.build_info, BuildConfig.COMMIT, BuildConfig.VERSION_NAME)
+            textSize = 13f
+            setPadding(0, pad / 8, 0, pad / 2)
         })
         status = TextView(this).apply { textSize = 16f }
         root.addView(status)
@@ -133,6 +155,15 @@ class MainActivity : Activity() {
         guestOnlyButton = button(R.string.start_guest_only) { SessionService.start(this) }
         stopButton = button(R.string.stop) { SessionService.stop(this) }
         root.addView(buttons)
+        val tools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, pad / 2)
+        }
+        tools.addView(Button(this).apply {
+            text = getString(R.string.save_report)
+            setOnClickListener { saveReport() }
+        })
+        root.addView(tools)
 
         logView = TextView(this).apply {
             typeface = Typeface.MONOSPACE
@@ -155,6 +186,7 @@ class MainActivity : Activity() {
                 }
                 if (!layout.hasProot) append("\n").append(getString(R.string.error_no_proot))
                 SessionService.lastError?.let { append("\n").append(getString(R.string.status_error, it)) }
+                reportNote?.let { append("\n").append(it) }
             }
             val ready = m != null && layout.hasProot
             startButton.isEnabled = ready
@@ -234,6 +266,78 @@ class MainActivity : Activity() {
         }, "s2q-install").start()
     }
 
+    // ----------------------------------------------------------------- report
+
+    /**
+     * Writes Download/steam2quest-report.txt: the session log, SteamVR's
+     * logs, the capture log and this app's own log, in one file that
+     * `adb pull` can fetch.
+     */
+    private fun saveReport() {
+        reportNote = getString(R.string.report_saving)
+        Thread({
+            reportNote = try {
+                val header = listOf(
+                    "build: ${BuildConfig.COMMIT} (version ${BuildConfig.VERSION_NAME})",
+                    "device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}), " +
+                        "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.DISPLAY}",
+                    "saved: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())} " +
+                        TimeZone.getDefault().id,
+                    "runtime: ${layout.installedManifest()?.description ?: "not installed"}",
+                    "session: running=${SessionService.running}, last exit=${SessionService.lastExitCode}, " +
+                        "last error=${SessionService.lastError}",
+                )
+                val name = writeToDownloads(Report.FILE_NAME, Report.build(layout, header, appLog()))
+                getString(R.string.report_saved, "${Environment.DIRECTORY_DOWNLOADS}/$name")
+            } catch (e: Exception) {
+                Log.e(S2q.TAG, "report failed", e)
+                getString(R.string.report_failed, e.message ?: e.toString())
+            }
+            Log.i(S2q.TAG, reportNote ?: "")
+            ui.post { refresh() }
+        }, "s2q-report").start()
+    }
+
+    /** This process's own log (an app may always read its own). */
+    private fun appLog(): String = try {
+        val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "--pid=${android.os.Process.myPid()}")
+            .redirectErrorStream(true)
+            .start()
+        val text = p.inputStream.bufferedReader().use { it.readText() }
+        p.waitFor()
+        text
+    } catch (e: Exception) {
+        "could not read the app log: $e\n"
+    }
+
+    /**
+     * Saves [text] as Download/[name] through MediaStore, which needs no
+     * permission, replacing this app's earlier copy. Returns the name the
+     * file got (MediaStore renames it if another app's file has the name).
+     */
+    private fun writeToDownloads(name: String, text: String): String {
+        val resolver = contentResolver
+        val downloads = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        resolver.query(
+            downloads, arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ?", arrayOf(name), null,
+        )?.use { c ->
+            while (c.moveToNext()) resolver.delete(ContentUris.withAppendedId(downloads, c.getLong(0)), null, null)
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        }
+        val uri = resolver.insert(downloads, values) ?: throw IOException("MediaStore did not create $name")
+        (resolver.openOutputStream(uri) ?: throw IOException("cannot write $uri")).use {
+            it.write(text.toByteArray())
+        }
+        return resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: name
+    }
+
     private fun tail(file: java.io.File, maxBytes: Int): String {
         if (!file.isFile) return getString(R.string.log_empty)
         return try {
@@ -253,5 +357,6 @@ class MainActivity : Activity() {
         private const val REQUEST_BUNDLE = 1
         private const val EXTRA_DEBUG_INSTALL = "s2q.install"
         private const val EXTRA_DEBUG_START_GUEST = "s2q.start_guest"
+        private const val EXTRA_DEBUG_SAVE_REPORT = "s2q.save_report"
     }
 }

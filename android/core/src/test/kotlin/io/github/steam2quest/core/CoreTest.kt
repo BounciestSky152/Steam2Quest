@@ -300,6 +300,39 @@ class CoreTest {
     }
 
     @Test
+    fun reportHasEveryLogInSections() {
+        Files.createDirectories(layout.logs.resolve("steamvr"))
+        Files.write(layout.sessionLog, (1..500).joinToString("") { "line $it\n" }.toByteArray())
+        Files.write(layout.logs.resolve("steamvr/vrserver.txt"), "vrserver says hi\n".toByteArray())
+        Files.write(layout.logs.resolve("steamvr/vrclient_vrcmd.txt"), "vrcmd says hi\n".toByteArray())
+        Files.write(layout.logs.resolve("selftest.txt"), "from-guest\n".toByteArray())
+        Files.write(layout.logs.resolve("session.log.1"), "old session\n".toByteArray())
+
+        val report = Report.build(layout, listOf("build: abc1234"), appLog = "app line 1\napp line 2\n")
+        val lines = report.lines()
+        assertEquals(listOf("Steam2Quest report", "build: abc1234"), lines.take(2))
+        val sections = lines.filter { it.startsWith("===== ") }
+        assertEquals(
+            listOf(
+                "===== session.log (last ${Report.SESSION_LINES} lines of ${Files.size(layout.sessionLog)} bytes)",
+                "===== capture.log: none",
+                "===== steamvr/vrclient_vrcmd.txt (last ${Report.LOG_LINES} lines of 14 bytes)",
+                "===== steamvr/vrserver.txt (last ${Report.LOG_LINES} lines of 17 bytes)",
+                "===== selftest.txt (last ${Report.LOG_LINES} lines of 11 bytes)",
+                "===== app log (last ${Report.APP_LINES} lines)",
+            ),
+            sections,
+        )
+        // Only the newest session lines; the previous session's log is left out.
+        assertTrue("line 101\n" in report && "line 500\n" in report)
+        assertFalse("line 100\n" in report)
+        assertFalse("old session" in report)
+        assertTrue(report.endsWith("app line 1\napp line 2\n"))
+        assertEquals("b\nc\n", Report.lastLines("a\nb\nc\n", 2))
+        assertEquals("", Report.lastLines("", 2))
+    }
+
+    @Test
     fun logTailReadsWholeLinesFromTheEnd() {
         val log = tmp.resolve("session.log")
         assertEquals("", LogTail.read(log))  // no file yet

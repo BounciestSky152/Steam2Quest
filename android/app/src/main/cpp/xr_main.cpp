@@ -55,6 +55,8 @@ constexpr float kButtonThreshold = 0.7f;
 constexpr int kPanelW = 1280, kPanelH = 800;
 constexpr float kPanelWidthM = 1.2f, kPanelDistanceM = 1.5f;
 constexpr int64_t kPanelRedrawNs = 1000000000LL;
+// Holding both thumbsticks down this long shows or hides the panel.
+constexpr int64_t kPanelChordNs = 1500000000LL;
 
 // ---------------------------------------------------------------------------
 // Small pose helpers (OpenXR and the bridge share conventions).
@@ -196,6 +198,9 @@ struct App {
     std::vector<XrSwapchainImageOpenGLESKHR> panel_images;
     bool panel_ready = false;         // the panel swapchain holds a drawn image
     int64_t panel_drawn_ns = 0;
+    bool panel_forced = false;        // shown over SteamVR's frames too
+    int64_t chord_since_ns = 0;       // both thumbsticks held down since
+    bool chord_handled = false;
 };
 
 int64_t MonotonicNs() {
@@ -508,7 +513,7 @@ bool CreatePanel(App &app) {
     }
     JNIEnv *env = app.jni;
     jclass cls = env->GetObjectClass(app.android->activity->clazz);
-    app.draw_status = env->GetMethodID(cls, "drawStatus", "(IILjava/nio/ByteBuffer;)V");
+    app.draw_status = env->GetMethodID(cls, "drawStatus", "(IILjava/nio/ByteBuffer;Z)V");
     env->DeleteLocalRef(cls);
     if (!app.draw_status || env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -560,7 +565,8 @@ void UpdatePanel(App &app) {
     if (app.panel_ready && now - app.panel_drawn_ns < kPanelRedrawNs) return;
     app.panel_drawn_ns = now;
     JNIEnv *env = app.jni;
-    env->CallVoidMethod(app.android->activity->clazz, app.draw_status, kPanelW, kPanelH, app.panel_buffer);
+    env->CallVoidMethod(app.android->activity->clazz, app.draw_status, kPanelW, kPanelH, app.panel_buffer,
+                        static_cast<jboolean>(app.frames_shown > 0));
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         env->ExceptionClear();
@@ -844,6 +850,26 @@ bool UpdateSwapchain(App &app, const XrView views_in_stage[2]) {
     return true;
 }
 
+// Holding both thumbsticks down for a moment shows or hides the status panel
+// over SteamVR's frames, so the session log can still be read once they
+// arrive. (Before the first frame the panel always shows.)
+void TogglePanelOnChord(App &app) {
+    const bool held = GetBool(app, app.stick_click, kLeft) && GetBool(app, app.stick_click, kRight);
+    if (!held) {
+        app.chord_since_ns = 0;
+        app.chord_handled = false;
+        return;
+    }
+    const int64_t now = MonotonicNs();
+    if (!app.chord_since_ns) app.chord_since_ns = now;
+    if (!app.chord_handled && now - app.chord_since_ns >= kPanelChordNs) {
+        app.chord_handled = true;
+        app.panel_forced = !app.panel_forced;
+        app.panel_drawn_ns = 0;  // redraw it now
+        LOGI("status panel %s", app.panel_forced ? "shown" : "hidden");
+    }
+}
+
 void RenderFrame(App &app) {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -861,6 +887,7 @@ void RenderFrame(App &app) {
     }
     PublishTracking(app, fs.predictedDisplayTime, focused);
     PlayHaptics(app);
+    if (focused) TogglePanelOnChord(app);
 
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pviews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
@@ -890,21 +917,12 @@ void RenderFrame(App &app) {
         if (located || app.have_image) {
             UpdateSwapchain(app, views);
         }
-        // Until SteamVR's first frame, the status panel in place of the backdrop.
-        if (app.frames_shown == 0) UpdatePanel(app);
-        const bool show_panel = app.frames_shown == 0 && app.panel_ready;
-        if (show_panel) {
-            panel.space = app.view;  // head-locked, so it is always in view
-            panel.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            panel.subImage.swapchain = app.panel_swapchain;
-            panel.subImage.imageRect.offset = {0, 0};
-            panel.subImage.imageRect.extent = {kPanelW, kPanelH};
-            panel.subImage.imageArrayIndex = 0;
-            panel.pose.orientation.w = 1.0f;
-            panel.pose.position = {0.0f, 0.0f, -kPanelDistanceM};
-            panel.size = {kPanelWidthM, kPanelWidthM * kPanelH / kPanelW};
-            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&panel);
-        } else if (app.have_image) {
+        // Until SteamVR's first frame, the status panel in place of the
+        // backdrop; after it, over SteamVR's frames when asked for.
+        const bool want_panel = app.frames_shown == 0 || app.panel_forced;
+        if (want_panel) UpdatePanel(app);
+        const bool show_panel = want_panel && app.panel_ready;
+        if (app.have_image && !(show_panel && app.frames_shown == 0)) {
             for (int e = 0; e < 2; e++) {
                 pviews[e].pose = app.shown_views[e];
                 pviews[e].fov = app.shown_fov[e];
@@ -918,6 +936,18 @@ void RenderFrame(App &app) {
             layer.viewCount = 2;
             layer.views = pviews;
             layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
+        }
+        if (show_panel) {
+            panel.space = app.view;  // head-locked, so it is always in view
+            panel.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            panel.subImage.swapchain = app.panel_swapchain;
+            panel.subImage.imageRect.offset = {0, 0};
+            panel.subImage.imageRect.extent = {kPanelW, kPanelH};
+            panel.subImage.imageArrayIndex = 0;
+            panel.pose.orientation.w = 1.0f;
+            panel.pose.position = {0.0f, 0.0f, -kPanelDistanceM};
+            panel.size = {kPanelWidthM, kPanelWidthM * kPanelH / kPanelW};
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&panel);
         }
     }
 

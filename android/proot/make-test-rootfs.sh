@@ -70,6 +70,8 @@ cd "$(dirname "$0")" && ./vrserver </dev/null >/dev/null 2>&1 &
 EOF
 cat > "$vr/vrserver" <<'EOF'
 #!/bin/sh
+mkdir -p /var/log/steam2quest/steamvr
+echo "stand-in vrserver: driver steam2quest loaded, HMD activated (args: $*)" >> /var/log/steam2quest/steamvr/vrserver.txt
 while :; do sleep 1; done
 EOF
 cat > "$vr/vrcmd" <<'EOF'

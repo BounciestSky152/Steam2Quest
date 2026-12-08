@@ -169,6 +169,15 @@ a session.
    ```bash
    adb logcat -s Steam2Quest
    ```
+6. To send someone everything at once, tap **Save report** in the app's
+   window. It writes `Download/steam2quest-report.txt`. The file holds the
+   build, the device, the session log, SteamVR's logs, the capture log and
+   the app's own log. Get it with:
+   ```bash
+   adb pull /sdcard/Download/steam2quest-report.txt
+   ```
+   The app's window and the headset panel both show which build is
+   installed (`Build abc1234`). The session log names it at each start.
 
 ## Session overrides
 
@@ -184,17 +193,42 @@ S2Q_BRIDGE_WAIT=300              # seconds to wait for the headset view
 S2Q_CAPTURE=0                    # don't install the compositor capture layer
 S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
+S2Q_VRSERVER_DIRECT=1            # start vrserver --keepalive itself, not through vrstartup
+S2Q_DISPLAY_MODE=window          # SteamVR extended mode (default: direct, see below)
 ```
+
+To add an override from your computer (this one starts vrserver directly):
+
+```bash
+adb shell "run-as io.github.bounciestsky152.steam2quest sh -c 'mkdir -p files/home/.config/steam2quest && echo S2Q_VRSERVER_DIRECT=1 >> files/home/.config/steam2quest/session.conf'"
+```
+
+To see the overrides that are set:
+
+```bash
+adb shell run-as io.github.bounciestsky152.steam2quest cat files/home/.config/steam2quest/session.conf
+```
+
+To remove them all:
+
+```bash
+adb shell run-as io.github.bounciestsky152.steam2quest rm -f files/home/.config/steam2quest/session.conf
+```
+
+Stop and start the session for a change to apply.
 
 The capture layer logs to `files/logs/capture.log` (`/var/log/steam2quest`
 in the guest), next to `session.log`.
 
 The SteamVR driver's `displayMode` setting chooses how `vrcompositor` reaches
-the headset. `"direct"` (the default) has it drive the layer's virtual display.
-`"window"` has it render into a desktop window the size of the headset, which
-the layer captures instead. Set it in
-`~/.config/openvr/config/steamvr.vrsettings`:
+the headset:
+- `"direct"` (the default) has it drive the layer's virtual display, as the
+  Frame's compositor drives its own panels.
+- `"window"` has it render into a desktop window the size of the headset,
+  which the layer captures instead. To open that window, `vrcompositor`
+  needs a display server (`DISPLAY` or `WAYLAND_DISPLAY`), and the session
+  does not start one yet.
 
-```json
-"driver_steam2quest": { "displayMode": "window" }
-```
+The session writes the setting into `driver_steam2quest` in
+`~/.config/openvr/config/steamvr.vrsettings` at every start, from
+`S2Q_DISPLAY_MODE`. Set it there, not in the settings file.

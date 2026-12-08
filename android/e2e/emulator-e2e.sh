@@ -122,6 +122,25 @@ check done yes
 printf '%s\n' "$log" | grep -q '^CHECK nameservers=[1-9]' || fail "no nameservers in the guest's resolv.conf"
 printf '%s\n' "$log" | grep -q 'SteamVR: vrserver is running' || fail "the stand-in SteamVR did not start"
 printf '%s\n' "$log" | grep -q 'SteamVR: vrserver is answering' || fail "the stand-in vrcmd did not attach to vrserver"
+printf '%s\n' "$log" | grep -q '^\[vrserver.txt\] stand-in vrserver' || fail "vrserver's driver lines are not in the session log"
 printf '%s\n' "$log" | grep -q 'session exited with status 0' || fail "session did not exit cleanly"
+build=$(printf '%s\n' "$log" | sed -n 's/.*starting session (build \([^)]*\)).*/\1/p' | tail -n1)
+[ -n "$build" ] || fail "the session log does not say which build ran"
+if [ -n "${GITHUB_SHA:-}" ] && [ "$build" != "${GITHUB_SHA:0:7}" ]; then
+    fail "the session log says build $build, expected ${GITHUB_SHA:0:7}"
+fi
+echo "ok: build=$build"
+
+echo "== save a report"
+report_file=/sdcard/Download/steam2quest-report.txt
+adb shell rm -f "$report_file" 2>/dev/null || true
+start --ez s2q.save_report true
+wait_until 60 "the report" sh -c "adb shell cat $report_file | grep -q '^===== app log'"
+report=$(adb shell cat "$report_file" | tr -d '\r')
+for want in "^build: $build" '^===== session.log' 'CHECK done=yes' '^===== steamvr/vrserver.txt' '^===== app log'; do
+    printf '%s\n' "$report" | grep -q "$want" || fail "the report lacks '$want'"
+done
+echo "ok: report ($(printf '%s\n' "$report" | wc -l) lines)"
+
 if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then fail "the app crashed"; fi
 echo "E2E PASSED"
