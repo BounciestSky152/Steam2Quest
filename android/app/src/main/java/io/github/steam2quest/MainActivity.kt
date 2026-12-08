@@ -289,7 +289,7 @@ class MainActivity : Activity() {
                 )
                 val name = writeToDownloads(Report.FILE_NAME, Report.build(layout, header, appLog()))
                 getString(R.string.report_saved, "${Environment.DIRECTORY_DOWNLOADS}/$name")
-            } catch (e: Exception) {
+            } catch (e: Throwable) {  // Errors too: a report must never take the app down
                 Log.e(S2q.TAG, "report failed", e)
                 getString(R.string.report_failed, e.message ?: e.toString())
             }

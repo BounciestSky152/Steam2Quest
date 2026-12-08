@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
@@ -13,6 +14,21 @@ kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }
+}
+
+// The app runs this code on Android (API 32), whose Java library is Java 8's
+// plus parts of later ones. Compile it against Java 8's library, so a newer
+// JDK method (Stream.toList() is Java 16's) fails the build instead of the
+// app. The tests run on the build machine's JDK and may use all of it.
+tasks.named<KotlinCompile>("compileKotlin") {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_1_8)
+        freeCompilerArgs.add("-Xjdk-release=1.8")
+    }
+}
+tasks.named<JavaCompile>("compileJava") {
+    sourceCompatibility = "1.8"
+    targetCompatibility = "1.8"
 }
 
 dependencies {

@@ -3,7 +3,6 @@ package io.github.steam2quest.core
 
 import java.nio.file.Files
 import java.nio.file.Path
-import kotlin.streams.toList
 
 /**
  * One text file with what is needed to see what a session did: the session
@@ -56,5 +55,5 @@ object Report {
 
     private fun files(dir: Path): List<Path> =
         if (!Files.isDirectory(dir)) emptyList()
-        else Files.list(dir).use { s -> s.filter { Files.isRegularFile(it) }.sorted().toList() }
+        else Files.newDirectoryStream(dir).use { s -> s.filter { Files.isRegularFile(it) }.sorted() }
 }
