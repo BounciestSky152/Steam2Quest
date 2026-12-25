@@ -430,11 +430,12 @@ find_pid() {
 pid_of() { find_pid "$1" && echo "$found_pid"; }
 running() { find_pid "$1"; }
 
-# Says what an exit status above 128 means. A SIGKILL from outside the guest
-# is most likely Android's limit on an app's child processes.
+# Says what an exit status from a signal (128 + its number) means; 255 and
+# the like are plain exit codes. A SIGKILL from outside the guest is most
+# likely Android's limit on an app's child processes.
 explain_status() {
     local status=$1 what=$2
-    [ "$status" -gt 128 ] 2>/dev/null || return 0
+    [ "$status" -gt 128 ] 2>/dev/null && [ "$status" -le 192 ] || return 0
     if [ "$status" = 137 ]; then
         log "$what was killed (SIGKILL). On Android 12 and newer that is usually the system's limit on an app's child processes: docs/BUILDING.md, Headset setup, step 3 has the adb commands that lift it"
     else
@@ -698,7 +699,9 @@ UNIT_ENV_PY
 
 if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ]; then
     frame_facts
-    if start_steamvr; then
+    start_steamvr || true
+    # Also when vrcmd could not attach: vrserver may run all the same.
+    if running vrserver; then
         probe_vrserver
         watch_compositor &
     fi

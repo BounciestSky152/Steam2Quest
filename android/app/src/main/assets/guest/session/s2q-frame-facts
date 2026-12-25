@@ -358,6 +358,8 @@ class Collector:
             self.exists.append("/" + rel + (" -> " + link if link else ""))
             return
         if is_dir:
+            if kind in ("tool", "full") and rel.startswith(self.sv + "/bin/"):
+                self.tools[name] = name + "/"
             return
         if link is not None:
             if kind in ("tool", "full") and rel.startswith(self.sv + "/bin/"):
