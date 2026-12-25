@@ -186,6 +186,9 @@ class MainActivity : Activity() {
                 }
                 if (!layout.hasProot) append("\n").append(getString(R.string.error_no_proot))
                 SessionService.lastError?.let { append("\n").append(getString(R.string.status_error, it)) }
+                if (SessionService.lastKilled && !SessionService.running) {
+                    append("\n").append(getString(R.string.status_killed))
+                }
                 reportNote?.let { append("\n").append(it) }
             }
             val ready = m != null && layout.hasProot
@@ -285,7 +288,7 @@ class MainActivity : Activity() {
                         TimeZone.getDefault().id,
                     "runtime: ${layout.installedManifest()?.description ?: "not installed"}",
                     "session: running=${SessionService.running}, last exit=${SessionService.lastExitCode}, " +
-                        "last error=${SessionService.lastError}",
+                        "killed=${SessionService.lastKilled}, last error=${SessionService.lastError}",
                 )
                 val name = writeToDownloads(Report.FILE_NAME, Report.build(layout, header, appLog()))
                 getString(R.string.report_saved, "${Environment.DIRECTORY_DOWNLOADS}/$name")

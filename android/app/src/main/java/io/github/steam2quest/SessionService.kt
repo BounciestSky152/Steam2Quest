@@ -31,9 +31,10 @@ class SessionService : Service() {
         startForeground(NOTIFICATION_ID, notification())
         if (session?.running != true) {
             val s = GuestSession(this)
-            s.onExit = { code ->
+            s.onExit = { code, killed ->
                 Log.i(S2q.TAG, "session ended ($code); stopping service")
                 lastExitCode = code
+                lastKilled = killed
                 running = false
                 stopSelf()
             }
@@ -42,6 +43,7 @@ class SessionService : Service() {
                 session = s
                 lastError = null
                 lastExitCode = null
+                lastKilled = false
                 running = true
                 acquireWakeLock()
             } catch (e: Exception) {
@@ -99,6 +101,9 @@ class SessionService : Service() {
 
         @Volatile var lastError: String? = null
         @Volatile var lastExitCode: Int? = null
+
+        /** Whether the last session was killed (SIGKILL) without Stop being pressed. */
+        @Volatile var lastKilled: Boolean = false
 
         /** Whether the guest session runs (read by the immersive view's status panel). */
         @Volatile var running: Boolean = false

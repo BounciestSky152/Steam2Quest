@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""s2q-frame-facts: what the Steam Frame's SteamVR, its headset drivers and
+gamescope expect from their surroundings, read from the files alone. Nothing
+is run, and only names and short messages are printed, never whole files.
+
+    s2q-frame-facts [ROOT | BUNDLE] [--steamvr DIR] [-o OUT]
+
+ROOT is a root filesystem (default /, as inside the Steam2Quest guest).
+BUNDLE is a runtime bundle made by s2q-image: its rootfs/ is read as it
+streams by, without unpacking.
+
+For each SteamVR tool and driver it lists the libraries it links and names,
+the GLIBC versions it needs, the functions it imports, the Vulkan extensions
+and OpenVR interfaces it names, the devices and system files it mentions, the
+environment variables, Wayland interfaces and D-Bus names in it, and its
+messages about displays. That shows how vrcompositor reaches the headset's
+display (VK_KHR_display, a DRM device, a Wayland DRM lease or X11 RandR), and
+what else SteamVR needs, without a round trip through the headset.
+"""
+import argparse
+import fnmatch
+import glob
+import json
+import mmap
+import os
+import re
+import struct
+import sys
+import tarfile
+
+VERSION = 1
+MAX_FILE = 512 << 20
+MAX_MESSAGES = 300
+WIDTH = 110
+
+# SteamVR tools read in full; the other files in bin/linuxarm64 get one line.
+FULL_TOOLS = ("vrcompositor*", "vrserver*", "vrstartup*", "vrcmd*", "vrclient*", "vrmonitor*",
+              "vrwebhelper*", "vrdashboard*", "libopenvr_api*", "steamxr*")
+# Files whose presence is worth knowing (display servers, display libraries).
+EXISTS = ("usr/bin/Xwayland", "usr/bin/Xvfb", "usr/bin/Xorg", "usr/bin/weston",
+          "usr/bin/kwin_wayland", "usr/bin/vulkaninfo")
+EXISTS_LIBS = ("libdrm.so*", "libgbm.so*", "libwayland-client.so*", "libwayland-server.so*",
+               "libX11.so*", "libXrandr.so*", "libxcb-randr.so*", "libvulkan.so*", "libEGL.so*")
+
+MACHINES = {3: "x86", 40: "arm", 62: "x86-64", 183: "aarch64", 243: "riscv"}
+ELF_TYPES = {1: "relocatable", 2: "executable", 3: "shared object", 4: "core"}
+
+PRINTABLE = re.compile(rb"[\x20-\x7e]{4,}")
+VK_EXTENSION = re.compile(
+    r"\bVK_(?:KHR|EXT|NV|NVX|AMD|AMDX|MESA|QCOM|ANDROID|VALVE|FB|ARM|IMG|INTEL|GOOGLE|HUAWEI|LUNARG"
+    r"|MSFT|SEC|MVK|QNX|NN|GGP|FUCHSIA|BRCM|JUICE|OHOS)_[A-Za-z0-9_]+")
+VK_LAYER = re.compile(r"\bVK_LAYER_[A-Za-z0-9_]+")
+INTERFACE = re.compile(r"\bI[A-Z][A-Za-z]+_[0-9]{3}\b")
+LIBRARY = re.compile(r"\blib[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*?\.so(?:\.[0-9]+)*")
+PATH = re.compile(r"(?<![A-Za-z0-9_.~-])/(?:dev|sys|proc|run|tmp|var|etc|usr|opt|data|vendor|system)"
+                  r"(?:/[A-Za-z0-9_.%@+:{}$,=-]*)+")
+UPPER = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
+WAYLAND = re.compile(r"\b(?:wl_[a-z][a-z_]*|(?:wp|zwp|xdg|zxdg|zwlr|gamescope|zkde|org_kde|ext|frog"
+                     r"|zxwayland|xwayland|kde)_[a-z0-9_]+_v[0-9]+)\b")
+DBUS = re.compile(r"\b(?:org|com|io|net)\.(?:freedesktop|kde|gnome|valvesoftware|valve|steampowered"
+                  r"|steamos|bluez|pipewire|mpris|canonical)(?:\.[A-Za-z0-9_]+)+")
+MESSAGE = re.compile(r"display|\bhmd\b|headset|direct ?mode|extended mode|\blease|\bdrm\b|\bkms\b|\bedid\b"
+                     r"|connector|randr|xlib|wayland|vsync|vblank|swapchain|\bplane\b|setcap|cap_sys"
+                     r"|capabilit|realtime|rtkit|sched_fifo|\bpanel", re.I)
+IMPORT = re.compile(r"^(?:drm|gbm_|wl_|xcb_|X(?!ML_)[A-Z]|vk[A-Z]|dl(?:open|sym|vsym)|(?:secure_)?getenv|clearenv"
+                    r"|setenv|unsetenv|putenv|exec|posix_spawn|fork|vfork|clone|prctl|cap[a-z_]|sched_"
+                    r"|setpriority|setrlimit|mlock|ioctl|open|shm_|memfd|eventfd|inotify|udev_|sd_|dbus_"
+                    r"|g_dbus|socket|bind$|connect$|setuid|setgid|setgroups|setres|unshare|setns|mount"
+                    r"|chroot|pivot_root|ptrace|seccomp|syscall$|bpf|timerfd|io_uring|SDL_|egl|gl[A-Z]"
+                    r"|AHardwareBuffer|ANativeWindow)")
+ENV_PREFIXES = {
+    "STEAM", "STEAMVR", "STEAMOS", "VR", "VRCOMPOSITOR", "VRSERVER", "VRMONITOR", "VRCLIENT", "OPENVR",
+    "OPENXR", "XR", "XDG", "WAYLAND", "SDL", "MESA", "TU", "LD", "DBUS", "PRESSURE", "SRT", "GAMESCOPE",
+    "ENABLE", "DISABLE", "DRI", "EGL", "GBM", "LIBGL", "RADV", "QCOM", "PULSE", "PIPEWIRE", "ALSA", "DEBUG",
+    "GTK", "QT", "KDE", "SYSTEMD", "INVOCATION", "NOTIFY", "JOURNAL", "DECKARD", "FRAME", "LIBVA",
+}
+VK_ENV_PREFIXES = ("VK_ICD", "VK_DRIVER", "VK_LAYER_PATH", "VK_ADD", "VK_INSTANCE", "VK_LOADER",
+                   "VK_DEVICE_SELECT", "VK_IMPLICIT")
+ENV_EXACT = {"DISPLAY", "XAUTHORITY", "HOME", "USER", "TMPDIR", "SHELL"}
+SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".inl", ".rs", ".m", ".mm")
+
+
+# ---------------------------------------------------------------------- ELF
+
+def cstr(data, off):
+    end = data.find(b"\0", off)
+    return data[off:end if end >= 0 else len(data)].decode("ascii", "replace")
+
+
+def version_key(name):
+    return tuple(int(n) for n in re.findall(r"\d+", name))
+
+
+def parse_elf(data):
+    """The facts in an ELF file's headers, or None if it is not one."""
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return None
+    cls, enc = data[4], data[5]
+    if enc != 1 or cls not in (1, 2):
+        return {"error": "unsupported ELF (class %d, encoding %d)" % (cls, enc)}
+    is64 = cls == 2
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if is64:
+        e_phoff, e_shoff = struct.unpack_from("<QQ", data, 0x20)
+        e_phentsize, e_phnum, e_shentsize, e_shnum, _ = struct.unpack_from("<HHHHH", data, 0x36)
+        sh_fmt, dyn_fmt, sym_size = "<IIQQQQIIQQ", "<qQ", 24
+    else:
+        e_phoff, e_shoff = struct.unpack_from("<II", data, 0x1C)
+        e_phentsize, e_phnum, e_shentsize, e_shnum, _ = struct.unpack_from("<HHHHH", data, 0x2A)
+        sh_fmt, dyn_fmt, sym_size = "<IIIIIIIIII", "<iI", 16
+    facts = {
+        "machine": MACHINES.get(e_machine, "machine %d" % e_machine),
+        "type": ELF_TYPES.get(e_type, "type %d" % e_type),
+        "interpreter": None, "needed": [], "runpath": [], "soname": None, "imports": [], "exports": 0,
+        "versions": {},
+    }
+    segments = read_segments(data, is64, e_phoff, e_phentsize, e_phnum)
+    interp = next((s for s in segments if s[0] == 3), None)
+    if interp is not None:
+        facts["interpreter"] = cstr(data, interp[1])
+        if e_type == 3:
+            facts["type"] = "executable (PIE)"
+    sections = []
+    if e_shoff and e_shnum and e_shoff + e_shnum * e_shentsize <= len(data):
+        for i in range(e_shnum):
+            f = struct.unpack_from(sh_fmt, data, e_shoff + i * e_shentsize)
+            sections.append({"type": f[1], "offset": f[4], "size": f[5], "link": f[6], "info": f[7],
+                             "entsize": f[9]})
+
+    def linked(sec):
+        return sections[sec["link"]] if sec["link"] < len(sections) else None
+
+    dynamic = next((s for s in sections if s["type"] == 6), None)
+    if dynamic is not None:
+        strtab = linked(dynamic)
+        step = struct.calcsize(dyn_fmt)
+        end = min(dynamic["offset"] + dynamic["size"], len(data))
+        for off in range(dynamic["offset"], end - step + 1, step):
+            tag, val = struct.unpack_from(dyn_fmt, data, off)
+            if tag == 0:
+                break
+            if strtab is not None and tag in (1, 14, 15, 29):
+                value = cstr(data, strtab["offset"] + val)
+                if tag == 1:
+                    facts["needed"].append(value)
+                elif tag == 14:
+                    facts["soname"] = value
+                else:
+                    facts["runpath"].append(value)
+    else:
+        facts["needed"] = needed_from_segments(data, segments, dyn_fmt)
+
+    dynsym = next((s for s in sections if s["type"] == 11), None)
+    if dynsym is not None:
+        strtab = linked(dynsym)
+        step = dynsym["entsize"] or sym_size
+        end = min(dynsym["offset"] + dynsym["size"], len(data))
+        for off in range(dynsym["offset"] + step, end - step + 1, step):
+            if is64:
+                st_name, _, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", data, off)
+            else:
+                st_name, _, _, _, _, st_shndx = struct.unpack_from("<IIIBBH", data, off)
+            if not st_name or strtab is None:
+                continue
+            if st_shndx == 0:
+                facts["imports"].append(cstr(data, strtab["offset"] + st_name))
+            else:
+                facts["exports"] += 1
+
+    verneed = next((s for s in sections if s["type"] == 0x6FFFFFFE), None)
+    if verneed is not None and linked(verneed) is not None:
+        strtab, off = linked(verneed), verneed["offset"]
+        for _ in range(verneed["info"] or 64):
+            if off + 16 > len(data):
+                break
+            _, count, file_name, aux, nxt = struct.unpack_from("<HHIII", data, off)
+            lib = cstr(data, strtab["offset"] + file_name)
+            aoff = off + aux
+            for _ in range(count):
+                if aoff + 16 > len(data):
+                    break
+                _, _, _, name, anext = struct.unpack_from("<IHHII", data, aoff)
+                facts["versions"].setdefault(lib, set()).add(cstr(data, strtab["offset"] + name))
+                if not anext:
+                    break
+                aoff += anext
+            if not nxt:
+                break
+            off += nxt
+    return facts
+
+
+def read_segments(data, is64, phoff, phentsize, phnum):
+    """(type, offset, vaddr, filesz) of each program header."""
+    segments = []
+    if not phoff or phoff + phnum * phentsize > len(data):
+        return segments
+    for i in range(phnum):
+        off = phoff + i * phentsize
+        if is64:
+            p_type, _, p_offset, p_vaddr, _, p_filesz, _, _ = struct.unpack_from("<IIQQQQQQ", data, off)
+        else:
+            p_type, p_offset, p_vaddr, _, p_filesz, _, _, _ = struct.unpack_from("<IIIIIIII", data, off)
+        segments.append((p_type, p_offset, p_vaddr, p_filesz))
+    return segments
+
+
+def needed_from_segments(data, segments, dyn_fmt):
+    """DT_NEEDED through the program headers, for files without sections."""
+
+    def to_offset(vaddr):
+        for p_type, p_offset, p_vaddr, p_filesz in segments:
+            if p_type == 1 and p_vaddr <= vaddr < p_vaddr + p_filesz:
+                return p_offset + vaddr - p_vaddr
+        return None
+
+    dynamic = next((s for s in segments if s[0] == 2), None)
+    if dynamic is None:
+        return []
+    entries, step = [], struct.calcsize(dyn_fmt)
+    for off in range(dynamic[1], min(dynamic[1] + dynamic[3], len(data)) - step + 1, step):
+        tag, val = struct.unpack_from(dyn_fmt, data, off)
+        if tag == 0:
+            break
+        entries.append((tag, val))
+    strtab = next((to_offset(v) for t, v in entries if t == 5), None)
+    if strtab is None:
+        return []
+    return [cstr(data, strtab + v) for t, v in entries if t == 1]
+
+
+# ------------------------------------------------------------------ strings
+
+def string_facts(data):
+    """Names and messages in a binary's printable strings, by kind."""
+    kinds = {k: set() for k in ("vulkan", "layers", "interfaces", "libraries", "paths", "environment",
+                                "wayland", "dbus")}
+    messages, seen = [], set()
+    for match in PRINTABLE.finditer(data):
+        s = match.group().decode("ascii")
+        if "VK_" in s:
+            kinds["vulkan"].update(VK_EXTENSION.findall(s))
+            kinds["layers"].update(VK_LAYER.findall(s))
+        if "_0" in s:
+            kinds["interfaces"].update(INTERFACE.findall(s))
+        if ".so" in s:
+            kinds["libraries"].update(LIBRARY.findall(s))
+        if "/" in s:
+            for p in PATH.findall(s):
+                if len(p) <= 160 and not p.endswith(SOURCE_SUFFIXES) and not p.startswith("/usr/include"):
+                    kinds["paths"].add(p)
+        for word in UPPER.findall(s):
+            if word in ENV_EXACT:
+                kinds["environment"].add(word)
+            elif "_" in word and word.split("_", 1)[0] in ENV_PREFIXES:
+                kinds["environment"].add(word)
+            elif word.startswith(VK_ENV_PREFIXES) and not VK_EXTENSION.fullmatch(word):
+                kinds["environment"].add(word)
+        if "_" in s:
+            kinds["wayland"].update(WAYLAND.findall(s))
+        if "." in s:
+            kinds["dbus"].update(DBUS.findall(s))
+        if 10 <= len(s) <= 200 and " " in s and MESSAGE.search(s) and s not in seen:
+            seen.add(s)
+            if len(messages) < MAX_MESSAGES:
+                messages.append(s)
+    return kinds, messages, len(seen)
+
+
+# ----------------------------------------------------------------- collector
+
+def wrap(items, indent="    "):
+    lines, line = [], indent
+    for item in items:
+        if len(line) + len(item) + 1 > WIDTH and line.strip():
+            lines.append(line.rstrip())
+            line = indent
+        line += item + " "
+    if line.strip():
+        lines.append(line.rstrip())
+    return lines
+
+
+def size_text(n):
+    for unit in ("bytes", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return ("%d %s" % (n, unit)) if unit == "bytes" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return str(n)
+
+
+class Collector:
+    def __init__(self, steamvr):
+        self.sv = steamvr.strip("/")
+        self.os = {}
+        self.top = {}        # SteamVR's top-level entries: name -> description
+        self.texts = {}      # small text files at SteamVR's top level
+        self.tools = {}      # bin/linuxarm64 entries: name -> one line
+        self.full = {}       # path -> lines
+        self.json = {}       # path -> lines
+        self.vulkan = {}     # manifest path -> one line
+        self.deckard = []
+        self.exists = []
+
+    def kind(self, rel):
+        """What to do with the file at rel (below the root, no leading /)."""
+        sv, depth = self.sv, self.sv.count("/")
+        if rel.startswith(sv + "/bin/linuxarm64/") and rel.count("/") == depth + 3:
+            name = rel.rsplit("/", 1)[1]
+            return "full" if any(fnmatch.fnmatch(name, p) for p in FULL_TOOLS) else "tool"
+        if rel.startswith(sv + "/drivers/"):
+            if fnmatch.fnmatch(rel, sv + "/drivers/*/bin/linuxarm64/*.so"):
+                return "full"
+            if fnmatch.fnmatch(rel, sv + "/drivers/*/driver.vrdrivermanifest") or \
+                    fnmatch.fnmatch(rel, sv + "/drivers/*/resources/settings/default.vrsettings"):
+                return "json"
+            return None
+        if rel.startswith(sv + "/") and rel.count("/") == depth + 1:
+            return "top"
+        if rel == "usr/bin/gamescope":
+            return "full"
+        if rel in EXISTS:
+            return "exists"
+        if rel.startswith("usr/lib/") and rel.count("/") == 2 and \
+                any(fnmatch.fnmatch(rel[8:], p) for p in EXISTS_LIBS):
+            return "exists"
+        if fnmatch.fnmatch(rel, "usr/share/vulkan/*.d/*.json") or fnmatch.fnmatch(rel, "etc/vulkan/*.d/*.json"):
+            return "vulkan"
+        if rel in ("etc/os-release", "usr/lib/os-release"):
+            return "os"
+        if rel.startswith("usr/share/deckard/") and rel.count("/") == 3:
+            return "deckard"
+        return None
+
+    def add(self, rel, kind, size, data=None, link=None, is_dir=False):
+        try:
+            self._add(rel, kind, size, data, link, is_dir)
+        except (struct.error, ValueError, IndexError) as e:  # a damaged or unusual file
+            self.full["/" + rel] = ["  could not read: %s" % e]
+
+    def _add(self, rel, kind, size, data, link, is_dir):
+        name = rel.rsplit("/", 1)[-1]
+        if kind == "top":
+            if is_dir:
+                self.top[name] = name + "/"
+            elif link is not None:
+                self.top[name] = "%s -> %s" % (name, link)
+            else:
+                self.top[name] = "%s (%s)" % (name, size_text(size))
+                if data is not None and size <= 4096 and name.endswith((".txt", ".json", ".vrpath", ".version")):
+                    self.texts[name] = data.decode("utf-8", "replace").splitlines()[:20]
+            return
+        if kind == "deckard":
+            self.deckard.append(name + ("/" if is_dir else ""))
+            return
+        if kind == "exists":
+            self.exists.append("/" + rel + (" -> " + link if link else ""))
+            return
+        if is_dir:
+            return
+        if link is not None:
+            if kind in ("tool", "full") and rel.startswith(self.sv + "/bin/"):
+                self.tools[name] = "%s -> %s" % (name, link)
+            elif kind == "full":
+                self.full["/" + rel] = ["  symbolic link to %s" % link]
+            return
+        if data is None:
+            note = "  %s, not read (too large or not a regular file)" % size_text(size)
+            if kind == "tool":
+                self.tools[name] = name + ":" + note
+            else:
+                self.full["/" + rel] = [note]
+            return
+        if kind == "os":
+            for line in data.decode("utf-8", "replace").splitlines():
+                key, _, value = line.partition("=")
+                if key in ("NAME", "VERSION_ID", "BUILD_ID", "VARIANT_ID", "IMAGE_ID", "IMAGE_VERSION"):
+                    self.os.setdefault(key, value.strip('"'))
+        elif kind == "vulkan":
+            self.vulkan["/" + rel] = self.vulkan_line(data)
+        elif kind == "json":
+            self.json["/" + rel] = self.json_lines(data)
+        elif kind == "tool":
+            self.tools[name] = "%s: %s" % (name, self.short(data, size))
+        elif kind == "full":
+            if rel.startswith(self.sv + "/bin/"):
+                self.tools[name] = "%s: %s (read in full below)" % (name, self.short(data, size, needed=False))
+            self.full["/" + rel] = self.describe(data, size)
+
+    @staticmethod
+    def short(data, size, needed=True):
+        elf = parse_elf(data)
+        if elf is None:
+            first = bytes(data[:200]).split(b"\n", 1)[0][:80]
+            if first.startswith(b"#!"):
+                return "script (%s), %s" % (first.decode("ascii", "replace"), size_text(size))
+            return "data, %s" % size_text(size)
+        if "error" in elf:
+            return elf["error"]
+        text = "%s %s, %s" % (elf["machine"], elf["type"], size_text(size))
+        if needed and elf["needed"]:
+            text += ", needs " + " ".join(elf["needed"])
+        return text
+
+    @staticmethod
+    def vulkan_line(data):
+        try:
+            doc = json.loads(data.decode("utf-8", "replace"))
+        except ValueError:
+            return "not JSON"
+        entry = doc.get("ICD") or doc.get("layer") or {}
+        if isinstance(entry, list):
+            entry = entry[0] if entry else {}
+        bits = [entry.get("name", ""), entry.get("library_path", ""), entry.get("api_version", "")]
+        return " ".join(b for b in bits if b)
+
+    @staticmethod
+    def json_lines(data):
+        text = data.decode("utf-8", "replace")
+        try:
+            text = json.dumps(json.loads(text), indent=1, sort_keys=False)
+        except ValueError:
+            pass
+        lines = text.splitlines()
+        return ["  " + l for l in lines[:200]] + (["  … %d more lines" % (len(lines) - 200)] if len(lines) > 200 else [])
+
+    @staticmethod
+    def describe(data, size):
+        elf = parse_elf(data)
+        if elf is None:
+            return ["  not an ELF file: " + Collector.short(data, size)]
+        if "error" in elf:
+            return ["  " + elf["error"]]
+        out = ["  %s %s, %s" % (elf["machine"], elf["type"], size_text(size))]
+        if elf["interpreter"]:
+            out.append("  interpreter: " + elf["interpreter"])
+        if elf["soname"]:
+            out.append("  soname: " + elf["soname"])
+        out.append("  links: " + (" ".join(elf["needed"]) or "nothing (static?)"))
+        if elf["runpath"]:
+            out.append("  runpath: " + " ".join(elf["runpath"]))
+        if elf["versions"]:
+            highest = []
+            for lib in sorted(elf["versions"]):
+                names = sorted(elf["versions"][lib], key=version_key)
+                highest.append("%s up to %s" % (lib, names[-1]))
+            out.append("  symbol versions: " + "; ".join(highest))
+        imports = sorted({i for i in elf["imports"] if IMPORT.match(i)})
+        out.append("  imports (%d of %d shown):" % (len(imports), len(elf["imports"])))
+        out += wrap(imports)
+        kinds, messages, total = string_facts(data)
+        for kind, title in (("vulkan", "vulkan extensions"), ("layers", "vulkan layers"),
+                            ("interfaces", "openvr interfaces"), ("libraries", "libraries named"),
+                            ("paths", "paths"), ("environment", "environment"), ("wayland", "wayland"),
+                            ("dbus", "d-bus")):
+            if kinds[kind]:
+                out.append("  %s (%d):" % (title, len(kinds[kind])))
+                out += wrap(sorted(kinds[kind]))
+        if messages:
+            shown = "" if total <= len(messages) else ", first %d shown" % len(messages)
+            out.append("  messages about displays and priority (%d%s):" % (total, shown))
+            out += ["    " + m for m in messages]
+        return out
+
+    def render(self, source, key):
+        out = ["Steam2Quest frame facts (s2q-frame-facts %d)" % VERSION, "source: " + source]
+        if key:
+            out.append("key: " + key)
+        out.append("os: " + (" ".join("%s=%s" % kv for kv in sorted(self.os.items())) or "unknown"))
+        out += ["", "== SteamVR at /" + self.sv]
+        if self.top:
+            out += wrap([self.top[k] for k in sorted(self.top)], indent="  ")
+        else:
+            out.append("  not found")
+        for name in sorted(self.texts):
+            out.append("  --- %s" % name)
+            out += ["    " + l for l in self.texts[name]]
+        if self.tools:
+            out += ["", "== /%s/bin/linuxarm64 (%d entries)" % (self.sv, len(self.tools))]
+            out += ["  " + self.tools[k] for k in sorted(self.tools)]
+        for path in sorted(self.full):
+            out += ["", "== " + path] + self.full[path]
+        for path in sorted(self.json):
+            out += ["", "== " + path] + self.json[path]
+        out += ["", "== Vulkan drivers and layers"]
+        out += ["  %s: %s" % (p, self.vulkan[p]) for p in sorted(self.vulkan)] or ["  none found"]
+        out += ["", "== /usr/share/deckard"] + (wrap(sorted(self.deckard), indent="  ") or ["  not found"])
+        out += ["", "== present"] + (wrap(sorted(self.exists), indent="  ") or ["  none of the display servers or libraries looked for"])
+        return "\n".join(out) + "\n"
+
+
+# ------------------------------------------------------------------ sources
+
+def read_dir(root, collector):
+    """Looks only where the collector wants to look: a root filesystem has far
+    more files than are of interest."""
+    sv = collector.sv
+    patterns = [sv + "/*", sv + "/bin/linuxarm64/*", sv + "/drivers/*/bin/linuxarm64/*.so",
+                sv + "/drivers/*/driver.vrdrivermanifest", sv + "/drivers/*/resources/settings/default.vrsettings",
+                "usr/bin/gamescope", "usr/share/vulkan/*.d/*.json", "etc/vulkan/*.d/*.json", "etc/os-release",
+                "usr/lib/os-release", "usr/share/deckard/*"] + list(EXISTS) + ["usr/lib/" + p for p in EXISTS_LIBS]
+    seen = set()
+    for pattern in patterns:
+        for path in sorted(glob.glob(os.path.join(root, pattern))):
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            if rel in seen:
+                continue
+            seen.add(rel)
+            kind = collector.kind(rel)
+            if kind is None:
+                continue
+            if os.path.islink(path):
+                # Not followed: an absolute target would lead out of the root.
+                # (etc/os-release is usually one; usr/lib/os-release is read.)
+                if kind != "os":
+                    collector.add(rel, kind, 0, link=os.readlink(path))
+                continue
+            if os.path.isdir(path):
+                collector.add(rel, kind, 0, is_dir=True)
+                continue
+            data = None
+            try:
+                size = os.path.getsize(path)
+                if size <= MAX_FILE and kind not in ("exists", "deckard"):
+                    with open(path, "rb") as fh:
+                        if kind in ("tool", "full") and size:
+                            # Binaries are mapped, not read: one in bin/ can be
+                            # hundreds of MB, of which a line needs the headers.
+                            data = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+                        else:
+                            data = fh.read()
+                collector.add(rel, kind, size, data)
+            except (OSError, ValueError) as e:
+                collector.add(rel, kind, 0, data=None)
+                print("s2q-frame-facts: %s: %s" % (path, e), file=sys.stderr)
+            finally:
+                if isinstance(data, mmap.mmap):
+                    data.close()
+
+
+def read_bundle(path, collector):
+    """A bundle's rootfs/, read as it streams by."""
+    with tarfile.open(path, "r|*") as tar:
+        for member in tar:
+            name = member.name[2:] if member.name.startswith("./") else member.name
+            if not name.startswith("rootfs/"):
+                continue
+            rel = name[len("rootfs/"):].rstrip("/")
+            kind = collector.kind(rel) if rel else None
+            if kind is None:
+                continue
+            if member.issym():
+                collector.add(rel, kind, 0, link=member.linkname)
+            elif member.islnk():
+                collector.add(rel, kind, 0, link="(hard link to /%s)" % member.linkname.split("rootfs/", 1)[-1])
+            elif member.isdir():
+                collector.add(rel, kind, 0, is_dir=True)
+            elif member.isfile():
+                data = None
+                if member.size <= MAX_FILE and kind not in ("exists", "deckard"):
+                    data = tar.extractfile(member).read()
+                collector.add(rel, kind, member.size, data)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    ap.add_argument("source", nargs="?", default="/",
+                    help="a root filesystem (default: /) or a runtime bundle made by s2q-image")
+    ap.add_argument("--steamvr", default="/opt/steamvr", help="SteamVR's directory in it (default: /opt/steamvr)")
+    ap.add_argument("--key", default="", help="a line for the header, to tell whether a saved copy is current")
+    ap.add_argument("-o", "--output", help="write to this file instead of standard output")
+    args = ap.parse_args(argv)
+
+    collector = Collector(args.steamvr)
+    if os.path.isdir(args.source):
+        read_dir(args.source, collector)
+    elif os.path.isfile(args.source) and tarfile.is_tarfile(args.source):
+        read_bundle(args.source, collector)
+    else:
+        print("s2q-frame-facts: %s is neither a directory nor a runtime bundle" % args.source, file=sys.stderr)
+        return 2
+    text = collector.render(args.source, args.key)
+    if args.output:
+        with open(args.output, "w") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -31,15 +31,37 @@ object LogTail {
                 val nl = buf.indexOf('\n'.code.toByte())
                 from = if (nl >= 0) nl + 1 else buf.size
             }
-            StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPLACE)
-                .onUnmappableCharacter(CodingErrorAction.REPLACE)
-                .decode(ByteBuffer.wrap(buf, from, buf.size - from))
-                .toString()
+            decode(buf, from, buf.size)
         }
     } catch (_: IOException) {
         ""
     }
+
+    /**
+     * The first [maxBytes] of the file as text, up to the last whole line; ""
+     * if it cannot be read.
+     */
+    fun readHead(path: Path, maxBytes: Int = 64 * 1024): String = try {
+        RandomAccessFile(path.toFile(), "r").use { f ->
+            val buf = ByteArray(minOf(f.length(), maxBytes.toLong()).toInt())
+            f.readFully(buf)
+            var to = buf.size
+            if (f.length() > buf.size) {
+                // The read ended mid-line: drop that partial line.
+                to = buf.lastIndexOf('\n'.code.toByte()) + 1
+            }
+            decode(buf, 0, to)
+        }
+    } catch (_: IOException) {
+        ""
+    }
+
+    private fun decode(buf: ByteArray, from: Int, to: Int): String =
+        StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+            .decode(ByteBuffer.wrap(buf, from, to - from))
+            .toString()
 
     /**
      * The last [rows] screen rows of [text], with lines longer than [cols]

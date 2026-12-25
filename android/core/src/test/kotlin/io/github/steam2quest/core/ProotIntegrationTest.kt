@@ -74,7 +74,8 @@ class ProotIntegrationTest {
         Files.write(selftest, SELFTEST.toByteArray())
         selftest.toFile().setExecutable(true)
         val conf = Files.createDirectories(layout.home.resolve(".config/steam2quest")).resolve("session.conf")
-        Files.write(conf, "S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\n".toByteArray())
+        Files.write(conf, ("S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\n" +
+            "S2Q_PROBE_DELAY=1\n").toByteArray())
 
         // The immersive view's side of the bridge.
         sim = ProcessBuilder(Paths.get(toolsDir, "s2q-bridge-sim").toString(),
@@ -130,6 +131,14 @@ class ProotIntegrationTest {
         assertTrue("SteamVR: vrserver is answering" in log, log)
         // What vrserver logged about the driver is shown in the session log (and so on the panel).
         assertTrue("[vrserver.txt] stand-in vrserver: driver steam2quest loaded" in log, log)
+        // What SteamVR's processes actually loaded, read from /proc. The stand-ins
+        // are shell scripts, so they load neither our driver nor Vulkan.
+        assertTrue(Regex("""vrserver \(pid \d+\) loaded drivers: none""").containsMatchIn(log), log)
+        assertTrue("vrserver has not loaded driver_steam2quest.so (or unloaded it)" in log, log)
+        assertTrue(Regex("""processes in this app: [1-9]\d* \(with vrcompositor\)""").containsMatchIn(log), log)
+        assertTrue(Regex("""vrcompositor started \(pid \d+\): """).containsMatchIn(log), log)
+        assertTrue("vrcompositor loaded: capture layer no; Vulkan drivers: none; also: none" in log, log)
+        assertTrue(Regex("""vrcompositor environment: .*XDG_RUNTIME_DIR=/run/user/1000""").containsMatchIn(log), log)
     }
 
     private fun run(vararg cmd: String) {
@@ -166,6 +175,7 @@ class ProotIntegrationTest {
             echo from-guest > /var/log/steam2quest/selftest.txt && echo "CHECK logs=ok"
             /opt/steam2quest/bin/s2q-bridge-probe --timeout 5
             echo "CHECK probe=${'$'}?"
+            sleep 3  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
             echo "CHECK done=yes"
         """.trimIndent() + "\n"
     }

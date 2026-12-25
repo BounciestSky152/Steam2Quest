@@ -146,8 +146,8 @@ a session.
    adb install -r app-debug.apk
    ```
 3. Android 12 and newer can kill an app's child processes beyond a small
-   limit. A Steam session needs many. These settings lift the limit on stock
-   Android 12L–14. Horizon OS has not been checked yet:
+   limit (32, across all apps). A Steam session needs many. These settings
+   lift the limit on stock Android 12L–14. Horizon OS has not been checked yet:
    ```bash
    adb shell settings put global settings_enable_monitor_phantom_procs false
    ```
@@ -157,6 +157,21 @@ a session.
    ```bash
    adb shell device_config put activity_manager max_phantom_processes 2147483647
    ```
+   To check them, the first should print `false` and the second
+   `2147483647`:
+   ```bash
+   adb shell settings get global settings_enable_monitor_phantom_procs
+   ```
+   ```bash
+   adb shell device_config get activity_manager max_phantom_processes
+   ```
+   When the limit kills something, the system log says so:
+   ```bash
+   adb logcat -d | grep -i phantom
+   ```
+   The session log counts the app's processes (`processes in this app: N`),
+   and the app's window and the headset panel say when Android killed the
+   session.
 4. Copy your bundle over and install it from the app:
    ```bash
    adb push steamframe-runtime.tar.gz /sdcard/Download/
@@ -170,14 +185,62 @@ a session.
    adb logcat -s Steam2Quest
    ```
 6. To send someone everything at once, tap **Save report** in the app's
-   window. It writes `Download/steam2quest-report.txt`. The file holds the
-   build, the device, the session log, SteamVR's logs, the capture log and
-   the app's own log. Get it with:
+   window. It writes `Download/steam2quest-report.txt`. The file holds:
+   - the build and the device;
+   - the session log, SteamVR's logs and the capture log;
+   - the frame facts (see below);
+   - the app's own log.
+
+   Get it with:
    ```bash
    adb pull /sdcard/Download/steam2quest-report.txt
    ```
    The app's window and the headset panel both show which build is
    installed (`Build abc1234`). The session log names it at each start.
+
+## What SteamVR needs (frame facts)
+
+`s2q-frame-facts` reads the Frame's SteamVR binaries and lists what they
+expect from their surroundings. It runs nothing, and it prints only names and
+short messages:
+- the libraries and functions they use;
+- the Vulkan extensions and OpenVR interfaces they name;
+- the devices and system files they mention;
+- the environment variables, Wayland interfaces and D-Bus names in them;
+- their messages about displays.
+
+That shows how `vrcompositor` reaches the headset's display: a Vulkan display
+(`VK_KHR_display`), a DRM device, a Wayland DRM lease or X11 RandR.
+
+The session runs it in the background once per SteamVR build, into
+`files/logs/frame-facts.txt`. On a computer, it reads a runtime bundle
+without unpacking it (Python 3 only, nothing to install):
+
+```bash
+python3 android/app/src/main/assets/guest/session/s2q-frame-facts steamframe-runtime.tar.gz -o frame-facts.txt
+```
+
+It also reads a root filesystem, such as a mounted image (`--steamvr` if
+SteamVR is not in `/opt/steamvr`):
+
+```bash
+python3 android/app/src/main/assets/guest/session/s2q-frame-facts /mnt/frame-root -o frame-facts.txt
+```
+
+## Reading the session log
+
+After SteamVR starts, the session reads `/proc` to say what SteamVR's
+processes actually loaded:
+
+| Line | What it means |
+|---|---|
+| `vrserver (pid N) loaded drivers: …` | `driver_steam2quest.so` must be in the list. If it is missing, SteamVR has no headset, and `vrserver.txt` says why. |
+| `vrcompositor started (pid N): …` | vrserver started the compositor, which it does once a headset is active. |
+| `vrcompositor loaded: capture layer yes; Vulkan drivers: libvulkan_freedreno.so` | Our capture layer and our Turnip are in the compositor. `no` or `none` means the Vulkan loader did not find them. |
+| `vrcompositor environment: …` | The variables that choose its display, GPU driver and layers. |
+| `vrcompositor (pid N) ended after about N s` | It stopped. The lines after it are its log's last words and the capture log. |
+| `processes in this app: N` | Past 32 with Android's limit in place (Headset setup, step 3), processes get killed. |
+| `… was killed (SIGKILL)` | Most likely Android's limit on child processes. |
 
 ## Session overrides
 
@@ -195,6 +258,8 @@ S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
 S2Q_VRSERVER_DIRECT=1            # start vrserver --keepalive itself, not through vrstartup
 S2Q_DISPLAY_MODE=window          # SteamVR extended mode (default: direct, see below)
+S2Q_COMPOSITOR_WAIT=90           # seconds to wait for vrcompositor before saying it did not start
+S2Q_PROBE_DELAY=20               # at most this many seconds before reading what vrcompositor loaded
 ```
 
 To add an override from your computer (this one starts vrserver directly):

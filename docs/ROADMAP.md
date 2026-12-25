@@ -19,7 +19,10 @@ Each milestone ends with something that can be checked on a headset.
       Linux and runs the whole app on an x86-64 Android emulator.
 - [ ] Start with `S2Q_SKIP_STEAMVR=1` and `S2Q_SESSION_CMD="bash -lc 'id; uname -a; ls /opt/steamvr'"`
       and get a clean log.
-- [ ] Phantom-process limits: detect them and explain the fix in the app.
+- [x] Phantom-process limits: detect them and explain the fix in the app.
+      (A SIGKILL of PRoot or of the session's processes is explained in the
+      session log, the app's window and the headset panel; the session log
+      counts the app's processes.)
 - [ ] Find out which Frame binaries fail under PRoot (sandboxing in
       `steamwebhelper`, `bwrap` in the Steam Linux Runtime, `pressure-vessel`)
       and add workarounds: flags, environment, or seccomp/namespace fallbacks.
@@ -46,8 +49,9 @@ Each milestone ends with something that can be checked on a headset.
       [ARCHITECTURE.md#frames](ARCHITECTURE.md#frames)): virtual direct-mode
       display, layer-owned swapchains, copy to frame slots on present,
       window capture for extended mode, emulated vblank. Tested on lavapipe.
-- [ ] Find out from `capture.log` which display path the Frame's
-      `vrcompositor` takes, and fill any gaps.
+- [ ] Find out from `capture.log` and `frame-facts.txt` which display path
+      the Frame's `vrcompositor` takes (`VK_KHR_display`, a DRM device, a
+      Wayland DRM lease, X11 RandR), and fill any gaps.
 - [ ] Frame pacing to the host's `xrWaitFrame` (vblank already follows the
       host's display clock). Report vsync timing to SteamVR.
 - [ ] Check sRGB handling and eye order in a test scene.

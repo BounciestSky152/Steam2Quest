@@ -307,6 +307,9 @@ class CoreTest {
         Files.write(layout.logs.resolve("steamvr/vrclient_vrcmd.txt"), "vrcmd says hi\n".toByteArray())
         Files.write(layout.logs.resolve("selftest.txt"), "from-guest\n".toByteArray())
         Files.write(layout.logs.resolve("session.log.1"), "old session\n".toByteArray())
+        val facts = (1..6000).joinToString("") { "fact $it\n" }
+        Files.write(layout.logs.resolve("frame-facts.txt"), facts.toByteArray())
+        Files.write(layout.logs.resolve("frame-facts.txt.part"), "half-written\n".toByteArray())
 
         val report = Report.build(layout, listOf("build: abc1234"), appLog = "app line 1\napp line 2\n")
         val lines = report.lines()
@@ -319,6 +322,7 @@ class CoreTest {
                 "===== steamvr/vrclient_vrcmd.txt (last ${Report.LOG_LINES} lines of 14 bytes)",
                 "===== steamvr/vrserver.txt (last ${Report.LOG_LINES} lines of 17 bytes)",
                 "===== selftest.txt (last ${Report.LOG_LINES} lines of 11 bytes)",
+                "===== frame-facts.txt (first ${Report.FACTS_LINES} lines of ${facts.length} bytes)",
                 "===== app log (last ${Report.APP_LINES} lines)",
             ),
             sections,
@@ -327,9 +331,23 @@ class CoreTest {
         assertTrue("line 101\n" in report && "line 500\n" in report)
         assertFalse("line 100\n" in report)
         assertFalse("old session" in report)
+        // The facts from their start.
+        assertTrue("\nfact 1\n" in report && "\nfact ${Report.FACTS_LINES}\n" in report)
+        assertFalse("\nfact ${Report.FACTS_LINES + 1}\n" in report)
+        assertFalse("half-written" in report)
         assertTrue(report.endsWith("app line 1\napp line 2\n"))
         assertEquals("b\nc\n", Report.lastLines("a\nb\nc\n", 2))
         assertEquals("", Report.lastLines("", 2))
+        assertEquals("a\nb\n", Report.firstLines("a\nb\nc\n", 2))
+    }
+
+    @Test
+    fun logHeadEndsAtALineBreak() {
+        val f = tmp.resolve("head.txt")
+        Files.write(f, "first line\nsecond line\nthird".toByteArray())
+        assertEquals("first line\n", LogTail.readHead(f, 15))
+        assertEquals("first line\nsecond line\nthird", LogTail.readHead(f, 100))
+        assertEquals("", LogTail.readHead(tmp.resolve("missing.txt")))
     }
 
     @Test

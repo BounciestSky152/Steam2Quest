@@ -81,7 +81,7 @@ as_app ls files/runtime/rootfs/bin/bash >/dev/null || fail "rootfs not unpacked"
 echo "installed: $(as_app cat files/runtime/manifest.json | tr -d '\r' | grep -o '"description": *"[^"]*"')"
 
 echo "== configure and start the guest session"
-printf '%s\n' "S2Q_BRIDGE_WAIT=2" "S2Q_SESSION_CMD=/home/steamos/selftest" > "$work/session.conf"
+printf '%s\n' "S2Q_BRIDGE_WAIT=2" "S2Q_SESSION_CMD=/home/steamos/selftest" "S2Q_PROBE_DELAY=1" > "$work/session.conf"
 put "$work/session.conf" files/home/.config/steam2quest/session.conf
 cat > "$work/selftest" <<'EOF'
 #!/bin/sh
@@ -95,6 +95,7 @@ echo x > /var/log/steam2quest/e2e.txt && echo "CHECK logs=ok"
 echo "CHECK proc=$(cat /proc/self/status | grep -c '^Pid:')"
 echo "CHECK kernel=$(uname -m)"
 /usr/bin/s2q-bridge-probe --timeout 1 >/dev/null 2>&1; echo "CHECK probe_without_bridge=$?"
+sleep 4  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
 echo "CHECK done=yes"
 EOF
 put "$work/selftest" files/home/selftest 755
@@ -123,6 +124,13 @@ printf '%s\n' "$log" | grep -q '^CHECK nameservers=[1-9]' || fail "no nameserver
 printf '%s\n' "$log" | grep -q 'SteamVR: vrserver is running' || fail "the stand-in SteamVR did not start"
 printf '%s\n' "$log" | grep -q 'SteamVR: vrserver is answering' || fail "the stand-in vrcmd did not attach to vrserver"
 printf '%s\n' "$log" | grep -q '^\[vrserver.txt\] stand-in vrserver' || fail "vrserver's driver lines are not in the session log"
+# The session reads what SteamVR's processes loaded from /proc, which Android
+# restricts more than desktop Linux does.
+printf '%s\n' "$log" | grep -q 'vrserver (pid [0-9]*) loaded drivers: none' || fail "the vrserver probe did not run"
+printf '%s\n' "$log" | grep -q 'vrcompositor loaded: capture layer no; Vulkan drivers: none' || fail "the vrcompositor probe did not run"
+printf '%s\n' "$log" | grep -q 'vrcompositor environment: .*XDG_RUNTIME_DIR=/run/user/1000' || fail "vrcompositor's environment was not read"
+printf '%s\n' "$log" | grep -q 'processes in this app: [1-9]' || fail "the processes were not counted"
+echo "ok: probes ($(printf '%s\n' "$log" | sed -n 's/.*processes in this app: \([0-9]*\) (with vrcompositor).*/\1/p' | head -n1) processes with vrcompositor)"
 printf '%s\n' "$log" | grep -q 'session exited with status 0' || fail "session did not exit cleanly"
 build=$(printf '%s\n' "$log" | sed -n 's/.*starting session (build \([^)]*\)).*/\1/p' | tail -n1)
 [ -n "$build" ] || fail "the session log does not say which build ran"

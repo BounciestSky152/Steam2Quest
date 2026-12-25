@@ -72,6 +72,13 @@ cat > "$vr/vrserver" <<'EOF'
 #!/bin/sh
 mkdir -p /var/log/steam2quest/steamvr
 echo "stand-in vrserver: driver steam2quest loaded, HMD activated (args: $*)" >> /var/log/steam2quest/steamvr/vrserver.txt
+# As the real one does once a headset is active.
+cd "$(dirname "$0")" && ./vrcompositor </dev/null >/dev/null 2>&1 &
+while :; do sleep 1; done
+EOF
+cat > "$vr/vrcompositor" <<'EOF'
+#!/bin/sh
+echo "stand-in vrcompositor: started" >> /var/log/steam2quest/steamvr/vrcompositor.txt
 while :; do sleep 1; done
 EOF
 cat > "$vr/vrcmd" <<'EOF'
@@ -87,6 +94,6 @@ done
 echo "stand-in vrcmd: no vrserver, and a background app does not start one"
 exit 255
 EOF
-chmod 755 "$vr/vrstartup" "$vr/vrserver" "$vr/vrcmd"
+chmod 755 "$vr/vrstartup" "$vr/vrserver" "$vr/vrcompositor" "$vr/vrcmd"
 
 echo "test rootfs in $out ($(du -sh "$out" | cut -f1))"

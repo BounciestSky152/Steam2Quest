@@ -400,18 +400,157 @@ show_steamvr_logs() {
     fi
 }
 
-# Whether a process with this name runs (PRoot's loader sets the real names).
-# A process that has exited keeps its name until it is reaped: skip those.
-running() {
-    local f stat
+# Whether process $1 runs. One that has exited keeps its /proc entry, and its
+# name, until it is reaped: those don't count.
+alive() {
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat=${stat##*") "}
+    case ${stat%% *} in Z | X | x) return 1 ;; esac
+}
+
+# The pid of a running process with this name (PRoot's loader sets the real
+# names), if there is one.
+pid_of() {
+    local f
     for f in /proc/[0-9]*/comm; do
         [ "$(cat "$f" 2>/dev/null)" = "$1" ] || continue
-        stat=$(cat "${f%/comm}/stat" 2>/dev/null) || continue
-        stat=${stat##*") "}
-        case ${stat%% *} in Z | X | x) continue ;; esac
+        f=${f%/comm}
+        alive "${f#/proc/}" || continue
+        echo "${f#/proc/}"
         return 0
     done
     return 1
+}
+running() { pid_of "$1" >/dev/null; }
+
+# Says what an exit status above 128 means. A SIGKILL from outside the guest
+# is most likely Android's limit on an app's child processes.
+explain_status() {
+    local status=$1 what=$2
+    [ "$status" -gt 128 ] 2>/dev/null || return 0
+    if [ "$status" = 137 ]; then
+        log "$what was killed (SIGKILL). On Android 12 and newer that is usually the system's limit on an app's child processes: docs/BUILDING.md, Headset setup, step 3 has the adb commands that lift it"
+    else
+        log "$what ended on signal $((status - 128))"
+    fi
+}
+
+# The environment of process $1 that decides its display, GPU driver and
+# Vulkan layers.
+env_of() {
+    local environ
+    environ=$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null) && [ -n "$environ" ] || {
+        echo "(could not read /proc/$1/environ)"
+        return 0
+    }
+    printf '%s\n' "$environ" \
+        | grep -E '^(S2Q_[A-Z_]*|VK_[A-Z_]*|DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|XDG_SESSION_TYPE|LD_PRELOAD|LD_LIBRARY_PATH|TU_DEBUG|MESA_[A-Z_]*|VRCOMPOSITOR_[A-Z_]*)=' \
+        | sed 's/^\([^=]*=.\{60\}\).*/\1.../' | tr '\n' ' '
+}
+
+# How many processes the app has (Android shows an app only its own). From
+# Android 12, the system kills apps' child processes past 32 in all, unless
+# the limit is lifted.
+count_processes() {
+    local f n=0
+    for f in /proc/[0-9]*; do
+        alive "${f#/proc/}" && n=$((n + 1))
+    done
+    log "processes in this app: $n ($1)"
+}
+
+# What vrserver loaded: our driver, and with forcedDriver only ours.
+probe_vrserver() {
+    local pid maps drivers
+    pid=$(pid_of vrserver) || return 0
+    count_processes "with vrserver"
+    if ! maps=$(cat "/proc/$pid/maps" 2>/dev/null) || [ -z "$maps" ]; then
+        log "vrserver (pid $pid): could not read /proc/$pid/maps"
+        return 0
+    fi
+    drivers=$(printf '%s\n' "$maps" | grep -o 'driver_[A-Za-z0-9_]*\.so' | sort -u | tr '\n' ' ')
+    drivers=${drivers% }
+    log "vrserver (pid $pid) loaded drivers: ${drivers:-none}"
+    case " $drivers " in
+        *" driver_steam2quest.so "*) ;;
+        *) log "vrserver has not loaded driver_steam2quest.so (or unloaded it), so SteamVR has no headset; vrserver.txt says why" ;;
+    esac
+}
+
+# vrserver starts vrcompositor once a headset is active, and starts it again
+# when it fails. For each start: what it loaded (the capture layer, a Vulkan
+# driver), its environment, and how long it ran. Runs in the background.
+watch_compositor() {
+    local pid i n up maps layer drivers others
+    local wait=${S2Q_COMPOSITOR_WAIT:-90} settle=${S2Q_PROBE_DELAY:-20}
+    for n in 1 2 3; do
+        pid=""
+        for i in $(seq 1 "$wait"); do
+            pid=$(pid_of vrcompositor) && break
+            if ! running vrserver; then
+                log "vrserver is gone; no longer watching for vrcompositor"
+                return 0
+            fi
+            sleep 1
+        done
+        if [ -z "$pid" ]; then
+            if [ "$n" = 1 ]; then
+                log "vrcompositor did not start within $wait s"
+                show_steamvr_logs 15 vrserver.txt
+            fi
+            return 0
+        fi
+        log "vrcompositor started (pid $pid): $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-160)"
+        # Until it has loaded Vulkan (the loader then opens the layers and the
+        # driver), or $settle seconds.
+        for i in $(seq 1 "$settle"); do
+            alive "$pid" || break
+            grep -qF '/libvulkan.so' "/proc/$pid/maps" 2>/dev/null && { sleep 2; break; }
+            sleep 1
+        done
+        up=$i
+        if alive "$pid" && { ! maps=$(cat "/proc/$pid/maps" 2>/dev/null) || [ -z "$maps" ]; }; then
+            log "vrcompositor (pid $pid): could not read /proc/$pid/maps"
+        elif alive "$pid"; then
+            case $maps in *libVkLayer_s2q_capture.so*) layer=yes ;; *) layer=no ;; esac
+            drivers=$(printf '%s\n' "$maps" | grep -o 'libvulkan_[A-Za-z0-9_]*\.so' | sort -u | tr '\n' ' ')
+            drivers=${drivers% }
+            others=""
+            for i in libvulkan.so.1 libdrm.so.2 libwayland-client.so.0 libX11.so.6; do
+                case $maps in *"/$i"*) others="${others:+$others }$i" ;; esac
+            done
+            log "vrcompositor loaded: capture layer $layer; Vulkan drivers: ${drivers:-none}; also: ${others:-none}"
+            log "vrcompositor environment: $(env_of "$pid")"
+            count_processes "with vrcompositor"
+        fi
+        while alive "$pid"; do
+            sleep 2
+            up=$((up + 2))
+        done
+        log "vrcompositor (pid $pid) ended after about $up s"
+        show_steamvr_logs 15 vrcompositor.txt
+        if [ -n "${S2Q_CAPTURE_LOG:-}" ] && [ "$S2Q_CAPTURE_LOG" -nt "$SESSION_MARK" ]; then
+            show_tail "$S2Q_CAPTURE_LOG" 10
+        fi
+        wait=30
+    done
+}
+
+# What the Frame's SteamVR binaries need from their surroundings (display
+# path, devices, environment), read once per SteamVR build into
+# logs/frame-facts.txt, which Save report includes. It only reads files, in
+# the background: that takes a while on the headset.
+frame_facts() {
+    local out=/var/log/steam2quest/frame-facts.txt script="$S2Q/session/s2q-frame-facts" key
+    [ -n "$STEAMVR" ] && [ -f "$script" ] && command -v python3 >/dev/null || return 0
+    key="$(stat -c '%s %Y' "$STEAMVR/bin/linuxarm64/vrcompositor" 2>/dev/null || echo none) $(cksum < "$script" | cut -d' ' -f1)"
+    if head -n 4 "$out" 2>/dev/null | grep -qxF "key: $key"; then
+        return 0
+    fi
+    log "reading what SteamVR's binaries need into logs/frame-facts.txt (in the background)"
+    (nice -n 10 python3 "$script" / --steamvr "$STEAMVR" --key "$key" -o "$out.part" && mv -f "$out.part" "$out") \
+        >/dev/null 2>&1 &
 }
 
 # Waits for vrserver while the launcher with pid $1 runs, up to $2 seconds.
@@ -433,6 +572,7 @@ wait_for_vrserver() {
             wait "$pid"
             rc=$?
             log "SteamVR: the launcher exited with status $rc and no vrserver is running"
+            explain_status "$rc" "the SteamVR launcher"
             return 1
         fi
         sleep 1
@@ -514,6 +654,8 @@ start_steamvr() {
             fi
             return 0
         fi
+        wait "$pid" 2>/dev/null
+        explain_status "$?" vrcmd
         if ! running vrserver; then
             log "SteamVR: vrserver stopped (see files/logs/steamvr)"
             show_steamvr_logs 25
@@ -548,7 +690,11 @@ UNIT_ENV_PY
 }
 
 if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ]; then
-    start_steamvr || true
+    frame_facts
+    if start_steamvr; then
+        probe_vrserver
+        watch_compositor &
+    fi
 fi
 
 # As the Frame's gamescope-session runs it.
@@ -586,7 +732,9 @@ if [ "${#session[@]}" -gt 0 ]; then
     "${session[@]}" &
     pids+=($!)
     wait "${pids[-1]}"
-    log "session command exited with status $?"
+    status=$?
+    log "session command exited with status $status"
+    explain_status "$status" "the session command"
     # Why the view may have stayed empty: the compositor's and server's last
     # words, and what the capture layer saw.
     show_steamvr_logs 15 vrserver.txt vrcompositor.txt

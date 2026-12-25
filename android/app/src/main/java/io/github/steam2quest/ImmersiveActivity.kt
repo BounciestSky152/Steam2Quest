@@ -91,6 +91,7 @@ class ImmersiveActivity : NativeActivity() {
     private fun note(steamvrShowing: Boolean): String {
         SessionService.lastError?.let { return getString(R.string.panel_error, it) }
         if (!SessionService.running) {
+            if (SessionService.lastKilled) return getString(R.string.panel_killed)
             SessionService.lastExitCode?.let { return getString(R.string.panel_ended, it) }
         }
         return getString(if (steamvrShowing) R.string.panel_over_steamvr else R.string.panel_starting)

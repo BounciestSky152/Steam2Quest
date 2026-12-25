@@ -17,6 +17,7 @@
     <string name="status_cancelled">Installation cancelled.</string>
     <string name="status_install_failed">Installation failed: %1$s</string>
     <string name="status_error">Last session error: %1$s</string>
+    <string name="status_killed">Android killed the last session (SIGKILL). On Android 12 and newer that is usually its limit on an app\'s child processes. docs/BUILDING.md, Headset setup, step 3 has the adb commands that lift it.</string>
     <string name="log_empty">(no session log yet)</string>
     <string name="build_info">Build %1$s, version %2$s</string>
 
@@ -33,6 +34,7 @@
     <string name="panel_starting">Starting SteamVR and Steam. The session log follows; this panel closes when SteamVR sends its first frame. Hold both thumbsticks down to bring it back later.</string>
     <string name="panel_over_steamvr">SteamVR is showing. Hold both thumbsticks down to hide this panel.</string>
     <string name="panel_ended">The session ended (status %1$d). Start it again from the Steam2Quest window.</string>
+    <string name="panel_killed">Android killed the session (SIGKILL), most likely for its limit on an app\'s child processes. Lift the limit as docs/BUILDING.md, Headset setup, step 3 shows, then start again from the Steam2Quest window.</string>
     <string name="panel_error">The session could not start: %1$s</string>
 
     <string name="notification_channel">Session</string>

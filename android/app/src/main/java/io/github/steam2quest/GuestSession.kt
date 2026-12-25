@@ -20,11 +20,15 @@ class GuestSession(private val context: Context) {
     private val layout: RuntimeLayout = S2q.layout(context)
     private var process: Process? = null
     private var waiter: Thread? = null
+    @Volatile private var stopRequested = false
 
     val running: Boolean get() = process?.isAlive == true
 
-    /** Called (on a background thread) when the guest exits. */
-    var onExit: ((Int) -> Unit)? = null
+    /**
+     * Called (on a background thread) when the guest exits, with its status and
+     * whether something other than [stop] killed it with SIGKILL.
+     */
+    var onExit: ((code: Int, killed: Boolean) -> Unit)? = null
 
     @Synchronized
     fun start() {
@@ -51,6 +55,7 @@ class GuestSession(private val context: Context) {
         pb.environment().putAll(launch.env)
         val p = pb.start()
         process = p
+        stopRequested = false
         Log.i(S2q.TAG, "guest session started")
 
         waiter = Thread({
@@ -59,9 +64,12 @@ class GuestSession(private val context: Context) {
             } catch (_: InterruptedException) {
                 -1
             }
+            // Process.waitFor gives 128 + the signal for a process a signal ended.
+            val killed = code == 128 + 9 && !stopRequested
             log.appendText("=== ${timestamp()} session exited with status $code ===\n")
-            Log.i(S2q.TAG, "guest session exited: $code")
-            onExit?.invoke(code)
+            if (killed) log.appendText(KILLED_NOTE)
+            Log.i(S2q.TAG, "guest session exited: $code" + if (killed) " (killed)" else "")
+            onExit?.invoke(code, killed)
         }, "s2q-guest-wait").apply { isDaemon = true; start() }
     }
 
@@ -69,6 +77,7 @@ class GuestSession(private val context: Context) {
     fun stop() {
         val p = process ?: return
         process = null
+        stopRequested = true
         // PRoot was started with --kill-on-exit: ending it ends the whole guest tree.
         p.destroy()
         try {
@@ -100,5 +109,9 @@ class GuestSession(private val context: Context) {
 
     companion object {
         private const val MAX_LOG_BYTES = 4L shl 20
+        private const val KILLED_NOTE =
+            "PRoot was killed (SIGKILL), and not by Stop. On Android 12 and newer that is usually the " +
+                "system's limit on an app's child processes: docs/BUILDING.md, Headset setup, step 3 has " +
+                "the adb commands that lift it. `adb logcat -d | grep -i phantom` shows whether it was.\n"
     }
 }
