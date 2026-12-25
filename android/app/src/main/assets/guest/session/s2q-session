@@ -400,29 +400,35 @@ show_steamvr_logs() {
     fi
 }
 
+# These poll /proc often, so they use only shell builtins: under PRoot every
+# program started is slow, and Android counts it against the app's limit on
+# child processes.
+
 # Whether process $1 runs. One that has exited keeps its /proc entry, and its
 # name, until it is reaped: those don't count.
 alive() {
     local stat
-    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
     stat=${stat##*") "}
     case ${stat%% *} in Z | X | x) return 1 ;; esac
 }
 
-# The pid of a running process with this name (PRoot's loader sets the real
-# names), if there is one.
-pid_of() {
-    local f
+# Sets found_pid to the pid of a running process with this name (PRoot's
+# loader sets the real names), if there is one.
+find_pid() {
+    local f name
     for f in /proc/[0-9]*/comm; do
-        [ "$(cat "$f" 2>/dev/null)" = "$1" ] || continue
+        { read -r name < "$f"; } 2>/dev/null || continue
+        [ "$name" = "$1" ] || continue
         f=${f%/comm}
         alive "${f#/proc/}" || continue
-        echo "${f#/proc/}"
+        found_pid=${f#/proc/}
         return 0
     done
     return 1
 }
-running() { pid_of "$1" >/dev/null; }
+pid_of() { find_pid "$1" && echo "$found_pid"; }
+running() { find_pid "$1"; }
 
 # Says what an exit status above 128 means. A SIGKILL from outside the guest
 # is most likely Android's limit on an app's child processes.
@@ -463,7 +469,8 @@ count_processes() {
 # What vrserver loaded: our driver, and with forcedDriver only ours.
 probe_vrserver() {
     local pid maps drivers
-    pid=$(pid_of vrserver) || return 0
+    find_pid vrserver || return 0
+    pid=$found_pid
     count_processes "with vrserver"
     if ! maps=$(cat "/proc/$pid/maps" 2>/dev/null) || [ -z "$maps" ]; then
         log "vrserver (pid $pid): could not read /proc/$pid/maps"
@@ -487,7 +494,7 @@ watch_compositor() {
     for n in 1 2 3; do
         pid=""
         for i in $(seq 1 "$wait"); do
-            pid=$(pid_of vrcompositor) && break
+            find_pid vrcompositor && { pid=$found_pid; break; }
             if ! running vrserver; then
                 log "vrserver is gone; no longer watching for vrcompositor"
                 return 0
