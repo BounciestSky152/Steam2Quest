@@ -207,7 +207,7 @@ short messages:
 - the Vulkan extensions and OpenVR interfaces they name;
 - the devices and system files they mention;
 - the environment variables, Wayland interfaces and D-Bus names in them;
-- their messages about displays.
+- their messages about displays and about what they require.
 
 That shows how `vrcompositor` reaches the headset's display: a Vulkan display
 (`VK_KHR_display`), a DRM device, a Wayland DRM lease or X11 RandR.

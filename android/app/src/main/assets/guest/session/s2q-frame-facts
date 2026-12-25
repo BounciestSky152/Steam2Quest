@@ -14,7 +14,7 @@ For each SteamVR tool and driver it lists the libraries it links and names,
 the GLIBC versions it needs, the functions it imports, the Vulkan extensions
 and OpenVR interfaces it names, the devices and system files it mentions, the
 environment variables, Wayland interfaces and D-Bus names in it, and its
-messages about displays. That shows how vrcompositor reaches the headset's
+messages about displays and requirements. That shows how vrcompositor reaches the headset's
 display (VK_KHR_display, a DRM device, a Wayland DRM lease or X11 RandR), and
 what else SteamVR needs, without a round trip through the headset.
 """
@@ -62,7 +62,8 @@ DBUS = re.compile(r"\b(?:org|com|io|net)\.(?:freedesktop|kde|gnome|valvesoftware
                   r"|steamos|bluez|pipewire|mpris|canonical)(?:\.[A-Za-z0-9_]+)+")
 MESSAGE = re.compile(r"display|\bhmd\b|headset|direct ?mode|extended mode|\blease|\bdrm\b|\bkms\b|\bedid\b"
                      r"|connector|randr|xlib|wayland|vsync|vblank|swapchain|\bplane\b|setcap|cap_sys"
-                     r"|capabilit|realtime|rtkit|sched_fifo|\bpanel", re.I)
+                     r"|capabilit|realtime|rtkit|sched_fifo|\bpanel"
+                     r"|\bextensions?\b|not supported|unsupported|\brequired?\b|\bmissing\b", re.I)
 IMPORT = re.compile(r"^(?:drm|gbm_|wl_|xcb_|X(?!ML_)[A-Z]|vk[A-Z]|dl(?:open|sym|vsym)|(?:secure_)?getenv|clearenv"
                     r"|setenv|unsetenv|putenv|exec|posix_spawn|fork|vfork|clone|prctl|cap[a-z_]|sched_"
                     r"|setpriority|setrlimit|mlock|ioctl|open|shm_|memfd|eventfd|inotify|udev_|sd_|dbus_"
@@ -461,7 +462,7 @@ class Collector:
                 out += wrap(sorted(kinds[kind]))
         if messages:
             shown = "" if total <= len(messages) else ", first %d shown" % len(messages)
-            out.append("  messages about displays and priority (%d%s):" % (total, shown))
+            out.append("  messages about displays, priority and requirements (%d%s):" % (total, shown))
             out += ["    " + m for m in messages]
         return out
 
