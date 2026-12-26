@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++ g++-aarch64-linux-gnu \
-            libvulkan-dev mesa-vulkan-drivers
+            libvulkan-dev mesa-vulkan-drivers libdrm-dev pkg-config
 
       - name: Build and test (x86-64)
         run: |
@@ -84,7 +84,7 @@ jobs:
           aarch64-linux-gnu-strip -o build/guest-bin/s2q-bridge-probe build/arm64/bridge/s2q-bridge-probe
           file build/guest-bin/s2q-bridge-probe | grep -q 'statically linked'
 
-      - name: Cross-build the compositor capture layer (aarch64)
+      - name: Cross-build the compositor capture layer and stand-in display (aarch64)
         run: |
           cmake -S layer -B build/layer-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LAYER_TESTS=OFF \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake"
@@ -96,6 +96,23 @@ jobs:
           test "$(aarch64-linux-gnu-nm -D --defined-only "$so" | awk '$2 == "T"' | wc -l)" = 3
           if aarch64-linux-gnu-readelf -d "$so" | grep -E 'NEEDED.*(libstdc|libvulkan)'; then exit 1; fi
           python3 -m json.tool build/layer-arm64/layer/VkLayer_s2q_capture.json >/dev/null
+          # The stand-in display is preloaded into every SteamVR process: only
+          # its libc hooks and s2q_drm_stand_in are exported, nothing beyond
+          # libc is needed, and the session checks it loads before using it.
+          so=build/layer-arm64/layer/libs2q_drm.so
+          file "$so"
+          aarch64-linux-gnu-strip "$so"
+          exports=$(aarch64-linux-gnu-nm -D --defined-only "$so" | awk '$2 == "T" { print $3 }')
+          test "$(wc -l <<<"$exports")" = 56
+          grep -qx s2q_drm_stand_in <<<"$exports"
+          if aarch64-linux-gnu-readelf -d "$so" | grep -E 'NEEDED' | grep -vE '\[(libc|libm|ld-linux-aarch64)\.so'; then exit 1; fi
+          echo "glibc needed: $(aarch64-linux-gnu-objdump -T "$so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
+          # The session's check of it: dynamically linked, so that it can be
+          # preloaded there.
+          probe=build/layer-arm64/layer/bin/s2q-drm-probe
+          aarch64-linux-gnu-strip "$probe"
+          file "$probe" | grep 'ARM aarch64' | grep -q 'dynamically linked'
+          echo "probe's glibc needed: $(aarch64-linux-gnu-objdump -T "$probe" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -169,14 +186,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++ gawk libtalloc-dev busybox-static bash-static file \
-            btrfs-progs
+            btrfs-progs libvulkan-dev
 
-      - name: Build PRoot (host) and the static bridge tools
+      - name: Build PRoot (host), the static bridge tools and the stand-in display
         run: |
           android/proot/build-proot.sh --host build/proot-host
           cmake -S bridge -B build/bridge -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_STATIC_TOOLS=ON
           cmake --build build/bridge
+          cmake -S layer -B build/layer-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LAYER_TESTS=OFF
+          cmake --build build/layer-host --target s2q_drm s2q-drm-probe
           android/proot/make-test-rootfs.sh build/test-rootfs build/bridge/s2q-bridge-probe
+          # For the launch path test: the same with a dynamically linked
+          # vrcompositor (s2q-drm-probe), in which the stand-in display loads.
+          android/proot/make-test-rootfs.sh --compositor build/layer-host/layer/bin/s2q-drm-probe \
+            build/test-rootfs-dynamic build/bridge/s2q-bridge-probe
 
       # The test rootfs has no Python, so check the session's OpenVR
       # registration (runtime path, driver, settings) on the host.
@@ -231,8 +254,9 @@ jobs:
         env:
           S2Q_TEST_BUNDLE: ${{ github.workspace }}/build/test-bundle.tar.gz
           S2Q_TEST_PROOT: ${{ github.workspace }}/build/proot-host
-          S2Q_TEST_ROOTFS: ${{ github.workspace }}/build/test-rootfs
+          S2Q_TEST_ROOTFS: ${{ github.workspace }}/build/test-rootfs-dynamic
           S2Q_TEST_TOOLS: ${{ github.workspace }}/build/bridge
+          S2Q_TEST_LAYER: ${{ github.workspace }}/build/layer-host/layer
         run: |
           status=0
           ./gradlew --no-daemon -Ps2q.coreOnly :core:test \
@@ -329,6 +353,7 @@ jobs:
                    assets/guest/driver/steam2quest/bin/linuxarm64/driver_steam2quest.so \
                    assets/guest/bin/s2q-bridge-probe assets/guest/session/s2q-session \
                    assets/guest/layer/libVkLayer_s2q_capture.so assets/guest/layer/VkLayer_s2q_capture.json \
+                   assets/guest/layer/libs2q_drm.so assets/guest/layer/bin/s2q-drm-probe \
                    ${{ needs.turnip.result == 'success' && 'assets/guest/mesa/lib/libvulkan_freedreno.so' || '' }}; do
             unzip -l "$apk" | grep -q " $f\$" || { echo "missing from the APK: $f"; exit 1; }
           done

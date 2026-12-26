@@ -49,9 +49,15 @@ Each milestone ends with something that can be checked on a headset.
       [ARCHITECTURE.md#frames](ARCHITECTURE.md#frames)): virtual direct-mode
       display, layer-owned swapchains, copy to frame slots on present,
       window capture for extended mode, emulated vblank. Tested on lavapipe.
-- [ ] Find out from `capture.log` and `frame-facts.txt` which display path
-      the Frame's `vrcompositor` takes (`VK_KHR_display`, a DRM device, a
-      Wayland DRM lease, X11 RandR), and fill any gaps.
+- [x] Stand-in DRM/KMS device for `vrcompositor` and `vrserver`
+      (`libs2q_drm.so`, see
+      [ARCHITECTURE.md#the-stand-in-display](ARCHITECTURE.md#the-stand-in-display)):
+      `/dev/dri/card0` with the headset on a DSI connector, tested with the
+      real libdrm.
+- [ ] Find out from `capture.log`, `drm.log` and `frame-facts.txt` which
+      display path the Frame's `vrcompositor` takes (`VK_KHR_display`, its own
+      KMS page flips, a Wayland DRM lease, X11 RandR), and fill any gaps. If it
+      flips framebuffers itself, capture them from the stand-in's CRTC.
 - [ ] Frame pacing to the host's `xrWaitFrame` (vblank already follows the
       host's display clock). Report vsync timing to SteamVR.
 - [ ] Check sRGB handling and eye order in a test scene.

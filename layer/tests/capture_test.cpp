@@ -15,6 +15,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <vulkan/vulkan.h>
 
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -537,6 +541,58 @@ void TestWindowMode() {
     vkDestroyInstance(instance, nullptr);
 }
 
+// -------------------------------------------------- the stand-in display
+
+// With libs2q_drm.so preloaded (the capture_layer_stand_in test): the layer
+// reports the stand-in's DRM nodes, which match /dev/dri/card0's.
+void TestStandIn() {
+    using Fn = int (*)(unsigned *, unsigned *, unsigned *);
+    auto stand_in = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "s2q_drm_stand_in"));
+    if (!stand_in || stand_in(nullptr, nullptr, nullptr) != 1) {
+        printf("== stand-in display: not loaded here (capture_layer_stand_in tests it)\n");
+        return;
+    }
+    printf("== stand-in display\n");
+    VkInstance instance = MakeInstance({VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME,
+                                        VK_EXT_ACQUIRE_DRM_DISPLAY_EXTENSION_NAME,
+                                        VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME});
+    VkPhysicalDevice pd = FirstDevice(instance);
+    uint32_t n = 0;
+    VK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, exts.data()));
+    bool offered = false;
+    for (auto &e : exts) offered |= !strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
+    CHECK(offered);
+
+    VkPhysicalDeviceDrmPropertiesEXT drm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drm};
+    vkGetPhysicalDeviceProperties2(pd, &props);
+    printf("DRM nodes: primary %lld:%lld, render %lld:%lld\n", (long long)drm.primaryMajor,
+           (long long)drm.primaryMinor, (long long)drm.renderMajor, (long long)drm.renderMinor);
+    CHECK(drm.hasPrimary && drm.hasRender);
+    const int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    struct stat st {};
+    CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISCHR(st.st_mode));
+    CHECK(st.st_rdev == makedev(drm.primaryMajor, drm.primaryMinor));
+    CHECK(stat("/dev/dri/renderD128", &st) == 0 && st.st_rdev == makedev(drm.renderMajor, drm.renderMinor));
+
+    // The compositor's path: its DRM descriptor and connector to a display.
+    auto getDrmDisplay = Proc<PFN_vkGetDrmDisplayEXT>(instance, "vkGetDrmDisplayEXT");
+    VkDisplayKHR display = VK_NULL_HANDLE;
+    VK(getDrmDisplay(pd, fd, 31, &display));
+    CHECK(display != VK_NULL_HANDLE);
+
+    // Enabling the extension works whether or not the driver has it.
+    Gpu gpu;
+    gpu.Init(pd, {VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME});
+    CHECK(gpu.device != VK_NULL_HANDLE);
+    gpu.Destroy();
+    if (fd >= 0) close(fd);
+    vkDestroyInstance(instance, nullptr);
+}
+
 // ---------------------------------------------------------------- inactive
 
 void TestInactive() {
@@ -588,6 +644,7 @@ int main() {
 
     TestDirectMode();
     TestWindowMode();
+    TestStandIn();
     TestInactive();
 
     g_server.Stop();

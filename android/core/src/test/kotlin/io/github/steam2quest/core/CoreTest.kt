@@ -319,6 +319,7 @@ class CoreTest {
             listOf(
                 "===== session.log (last ${Report.SESSION_LINES} lines of ${Files.size(layout.sessionLog)} bytes)",
                 "===== capture.log: none",
+                "===== drm.log: none",
                 "===== steamvr/vrclient_vrcmd.txt (last ${Report.LOG_LINES} lines of 14 bytes)",
                 "===== steamvr/vrserver.txt (last ${Report.LOG_LINES} lines of 17 bytes)",
                 "===== selftest.txt (last ${Report.LOG_LINES} lines of 11 bytes)",

@@ -20,7 +20,7 @@ On Debian or Ubuntu, this installs the compilers for this section and the
 next (the aarch64 cross compiler is for the headset builds):
 
 ```bash
-sudo apt install cmake ninja-build g++ g++-aarch64-linux-gnu libvulkan-dev mesa-vulkan-drivers
+sudo apt install cmake ninja-build g++ g++-aarch64-linux-gnu libvulkan-dev mesa-vulkan-drivers libdrm-dev pkg-config
 ```
 
 ```bash
@@ -54,7 +54,10 @@ Then point the driver at the simulator's socket. Either start SteamVR with
 
 The layer (`layer/`) is a Vulkan layer for SteamVR's `vrcompositor`. Its test
 runs on Mesa's software Vulkan driver (lavapipe, from `mesa-vulkan-drivers`),
-so it needs no GPU:
+so it needs no GPU. The same directory builds the stand-in display
+(`libs2q_drm.so`, see
+[ARCHITECTURE.md](ARCHITECTURE.md#the-stand-in-display)). Its tests drive it
+through the real libdrm (`libdrm-dev`):
 
 ```bash
 cmake -S layer -B build/layer -G Ninja && cmake --build build/layer && ctest --test-dir build/layer --output-on-failure
@@ -66,7 +69,8 @@ For the headset:
 cmake -S layer -B build/layer-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LAYER_TESTS=OFF -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/aarch64-linux-gnu.cmake" && cmake --build build/layer-arm64
 ```
 
-The layer and its manifest end up in `build/layer-arm64/layer/`.
+The layer, its manifest and `libs2q_drm.so` end up in
+`build/layer-arm64/layer/`.
 
 ## Turnip (GPU driver for the guest)
 
@@ -91,7 +95,7 @@ mkdir -p android/app/src/main/assets/guest/driver && cp -r build/arm64/steam2que
 ```
 
 ```bash
-mkdir -p android/app/src/main/assets/guest/layer && cp build/layer-arm64/layer/* android/app/src/main/assets/guest/layer/
+mkdir -p android/app/src/main/assets/guest/layer && cp -r build/layer-arm64/layer/. android/app/src/main/assets/guest/layer/
 ```
 
 ```bash
@@ -187,7 +191,8 @@ a session.
 6. To send someone everything at once, tap **Save report** in the app's
    window. It writes `Download/steam2quest-report.txt`. The file holds:
    - the build and the device;
-   - the session log, SteamVR's logs and the capture log;
+   - the session log, SteamVR's logs, the capture log and the stand-in
+     display's log;
    - the frame facts (see below);
    - the app's own log.
 
@@ -236,9 +241,13 @@ processes actually loaded:
 |---|---|
 | `vrserver (pid N) loaded drivers: …` | `driver_steam2quest.so` must be in the list. If it is missing, SteamVR has no headset, and `vrserver.txt` says why. |
 | `vrcompositor started (pid N): …` | vrserver started the compositor, which it does once a headset is active. |
-| `vrcompositor loaded: capture layer yes; Vulkan drivers: libvulkan_freedreno.so` | Our capture layer and our Turnip are in the compositor. `no` or `none` means the Vulkan loader did not find them. |
+| `stand-in display: on for vrcompositor,vrserver …; its test: /dev/dri/card0: 226:0, msm 1.12.0; DSI-1 connected, 3360x1760 at 90.00 Hz; vblank every 11.1 ms` | The session preloads the stand-in display into SteamVR. Its test program (`s2q-drm-probe`) found the headset's connector there, with the immersive view's size and refresh rate. 3360x1760 at 90 Hz are the defaults it uses until it reaches the immersive view. |
+| `stand-in display: its test failed (status N)` | The test program did not find a connected connector with a mode, so vrcompositor will likely not find one either. The line before it says what it saw. |
+| `stand-in display: not used, it does not load in this guest (…)` | The library needs a newer glibc than the guest has, or is damaged. SteamVR starts without it. |
+| `vrcompositor loaded: capture layer yes; Vulkan drivers: libvulkan_freedreno.so; also: … libs2q_drm.so` | Our capture layer, our Turnip and the stand-in display are in the compositor. `no` or `none` means the Vulkan loader did not find them. |
 | `vrcompositor environment: …` | The variables that choose its display, GPU driver and layers. |
-| `vrcompositor (pid N) ended after about N s` | It stopped. The lines after it are its log's last words and the capture log. |
+| `vrcompositor (pid N) ended after about N s` | It stopped. The lines after it are its log's last words, the capture log and `drm.log`. |
+| `[drm.log] … stand-in display active in vrcompositor` | The compositor found the stand-in. Its next lines say what it opened and asked the device for. |
 | `processes in this app: N` | Past 32 with Android's limit in place (Headset setup, step 3), processes get killed. |
 | `… was killed (SIGKILL)` | Most likely Android's limit on child processes. |
 
@@ -256,6 +265,10 @@ S2Q_BRIDGE_WAIT=300              # seconds to wait for the headset view
 S2Q_CAPTURE=0                    # don't install the compositor capture layer
 S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
+S2Q_DRM=0                        # don't preload the stand-in display into SteamVR
+S2Q_DRM_PROCESS=vrcompositor     # the processes it acts in (default vrcompositor,vrserver; "*": any)
+S2Q_DRM_CONNECTOR=DP             # its connector type: DSI (default), DP, HDMI-A, eDP or Virtual
+S2Q_DRM_DRIVER=msm               # the driver name it reports
 S2Q_VRSERVER_DIRECT=1            # start vrserver --keepalive itself, not through vrstartup
 S2Q_DISPLAY_MODE=window          # SteamVR extended mode (default: direct, see below)
 S2Q_COMPOSITOR_WAIT=90           # seconds to wait for vrcompositor before saying it did not start
@@ -283,7 +296,8 @@ adb shell run-as io.github.bounciestsky152.steam2quest rm -f files/home/.config/
 Stop and start the session for a change to apply.
 
 The capture layer logs to `files/logs/capture.log` (`/var/log/steam2quest`
-in the guest), next to `session.log`.
+in the guest), next to `session.log`. The stand-in display logs to
+`files/logs/drm.log`. That file starts empty at each session.
 
 The SteamVR driver's `displayMode` setting chooses how `vrcompositor` reaches
 the headset:

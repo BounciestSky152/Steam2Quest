@@ -1,0 +1,20 @@
+/* libs2q_drm.so: the libc functions the stand-in display answers for, and its
+ * query for the capture layer. Everything else stays inside. */
+{
+  global:
+    open; open64; openat; openat64;
+    __open_2; __open64_2; __openat_2; __openat64_2;
+    fopen; fopen64;
+    opendir; scandir; scandir64; glob; glob64;
+    inotify_add_watch;
+    stat; stat64; lstat; lstat64; fstat; fstat64; fstatat; fstatat64; statx;
+    __xstat; __xstat64; __lxstat; __lxstat64; __fxstat; __fxstat64; __fxstatat; __fxstatat64;
+    access; faccessat; euidaccess; eaccess;
+    readlink; readlinkat; __readlink_chk; __readlinkat_chk;
+    realpath; canonicalize_file_name; __realpath_chk;
+    ioctl; mmap; mmap64;
+    close; close_range; closefrom;
+    dup; dup2; dup3; fcntl; fcntl64;
+    s2q_drm_stand_in;
+  local: *;
+};

@@ -12,6 +12,7 @@
 #   S2Q_BRIDGE_WAIT=30          (seconds to wait for the immersive view's bridge)
 #   S2Q_VRSERVER_DIRECT=1       (start vrserver --keepalive itself, not vrstartup)
 #   S2Q_DISPLAY_MODE=window     (SteamVR extended mode; default direct)
+#   S2Q_DRM=0                   (no stand-in display for vrcompositor)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -155,6 +156,49 @@ if [ -S "$BRIDGE" ]; then
     fi
 else
     log "no bridge after ${wait_s}s (is the immersive view open?); continuing"
+fi
+
+# Stand-in display (see docs/ARCHITECTURE.md#the-stand-in-display). The
+# Frame's compositor drives the headset's panels through DRM/KMS, and Horizon
+# OS gives apps no DRM device. libs2q_drm.so, preloaded into SteamVR (see
+# steamvr_tool), emulates one in vrcompositor and vrserver (S2Q_DRM_PROCESS):
+# /dev/dri/card0 with the headset on a DSI connector, in the immersive view's
+# mode, with vblanks at its frame rate. A preloaded library that does not load
+# stops every process it is preloaded into, so it is used only once a test
+# program has started with it. After the bridge wait, so that the test sees
+# the immersive view's mode.
+DRM_PRELOAD=""
+drm_lib="$S2Q/layer/libs2q_drm.so"
+# Its files, left behind by processes that crashed.
+find /tmp -maxdepth 1 -name 's2q-drm-*' -exec rm -r {} + 2>/dev/null
+if [ "${S2Q_DRM:-1}" = 0 ]; then
+    log "stand-in display: off (S2Q_DRM=0)"
+elif [ ! -f "$drm_lib" ]; then
+    log "stand-in display: not installed"
+elif ! drm_out=$(LD_PRELOAD="$drm_lib" env true 2>&1) || [ -n "$drm_out" ]; then
+    log "stand-in display: not used, it does not load in this guest ($(ldd --version 2>/dev/null | head -n1)): $(printf '%s' "$drm_out" | tr '\n' ' ' | cut -c1-300)"
+else
+    export S2Q_DRM=1 S2Q_DRM_LOG="${S2Q_DRM_LOG:-/var/log/steam2quest/drm.log}"
+    : > "$S2Q_DRM_LOG"
+    # What a process it is active in sees: the device, the headset's mode
+    # (from the immersive view, once it runs) and the vblank clock.
+    drm_probe="$S2Q/layer/bin/s2q-drm-probe"
+    if [ -x "$drm_probe" ]; then
+        drm_test=$(S2Q_DRM_PROCESS=s2q-drm-probe S2Q_DRM_LOG=/dev/null LD_PRELOAD="$drm_lib" "$drm_probe" 2>&1)
+        drm_rc=$?
+    else
+        drm_test=$(S2Q_DRM_PROCESS=stat S2Q_DRM_LOG=/dev/null LD_PRELOAD="$drm_lib" \
+            stat -c '%n: %F %Hr:%Lr' /dev/dri/card0 /dev/dri/renderD128 2>&1)
+        drm_rc=$?
+    fi
+    drm_test=$(printf '%s' "$drm_test" | tr '\n' ' ')
+    if [ "$drm_rc" -ge 128 ]; then
+        log "stand-in display: not used, a test program ended on signal $((drm_rc - 128)) with it: $drm_test"
+    else
+        DRM_PRELOAD="$drm_lib"
+        log "stand-in display: on for ${S2Q_DRM_PROCESS:-vrcompositor,vrserver} (log: $S2Q_DRM_LOG); its test: ${drm_test:-no output}"
+        [ "$drm_rc" = 0 ] || log "stand-in display: its test failed (status $drm_rc), so vrcompositor will likely not find it either"
+    fi
 fi
 
 # ---------------------------------------------------------------- home setup
@@ -525,7 +569,7 @@ watch_compositor() {
             drivers=$(printf '%s\n' "$maps" | grep -o 'libvulkan_[A-Za-z0-9_]*\.so' | sort -u | tr '\n' ' ')
             drivers=${drivers% }
             others=""
-            for i in libvulkan.so.1 libdrm.so.2 libwayland-client.so.0 libX11.so.6; do
+            for i in libvulkan.so.1 libdrm.so.2 libgbm.so.1 libudev.so.1 libs2q_drm.so libwayland-client.so.0 libX11.so.6; do
                 case $maps in *"/$i"*) others="${others:+$others }$i" ;; esac
             done
             log "vrcompositor loaded: capture layer $layer; Vulkan drivers: ${drivers:-none}; also: ${others:-none}"
@@ -541,6 +585,7 @@ watch_compositor() {
         if [ -n "${S2Q_CAPTURE_LOG:-}" ] && [ "$S2Q_CAPTURE_LOG" -nt "$SESSION_MARK" ]; then
             show_tail "$S2Q_CAPTURE_LOG" 10
         fi
+        [ -z "$DRM_PRELOAD" ] || show_tail "$S2Q_DRM_LOG" 10
         wait=30
     done
 }
@@ -588,12 +633,20 @@ wait_for_vrserver() {
     return 2
 }
 
+# Preloads the stand-in display, if it is used, into what this shell starts.
+with_stand_in() {
+    [ -n "$DRM_PRELOAD" ] || return 0
+    case ":${LD_PRELOAD:-}:" in *":$DRM_PRELOAD:"*) return 0 ;; esac
+    export LD_PRELOAD="$DRM_PRELOAD${LD_PRELOAD:+:$LD_PRELOAD}"
+}
+
 # Runs a SteamVR tool as the Frame's units do: through select_steamvr.sh, or
 # directly from its own directory (S2Q_DIRECT_STEAMVR=1, or no such script).
 # It execs: call it in a subshell.
 steamvr_tool() {
     local select=/usr/share/deckard/select_steamvr.sh tool=$1
     shift
+    with_stand_in
     if [ -x "$select" ] && [ "${S2Q_DIRECT_STEAMVR:-0}" != 1 ]; then
         exec "$select" "$tool" "$@"
     fi
@@ -611,7 +664,7 @@ start_steamvr() {
     if [ ! -e "$STEAMVR/bin/linuxarm64/vrstartup" ]; then
         if [ -x "$STEAMVR/bin/vrstartup.sh" ]; then
             log "starting SteamVR: $STEAMVR/bin/vrstartup.sh"
-            "$STEAMVR/bin/vrstartup.sh" &
+            (with_stand_in; exec "$STEAMVR/bin/vrstartup.sh") &
             pids+=($!)
             rc=0
             wait_for_vrserver "$!" 60 || rc=$?
@@ -751,6 +804,7 @@ if [ "${#session[@]}" -gt 0 ]; then
     if [ -n "${S2Q_CAPTURE_LOG:-}" ] && [ "$S2Q_CAPTURE_LOG" -nt "$SESSION_MARK" ]; then
         show_tail "$S2Q_CAPTURE_LOG" 15
     fi
+    [ -z "$DRM_PRELOAD" ] || show_tail "$S2Q_DRM_LOG" 15
 else
     log "nothing to start (no steam binary found); idling so the log stays readable"
     while sleep 3600; do :; done

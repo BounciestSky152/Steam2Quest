@@ -231,6 +231,64 @@ frame is about 23 MB. 90 Hz through a CPU copy and a texture upload is about
 `AHardwareBuffer` allocated by the app, passed to the guest as a dma-buf, and
 imported by Turnip-KGSL, with GPU fences instead of slot states.
 
+## The stand-in display
+
+The Frame's `vrcompositor` owns its panels through DRM/KMS: it opens the
+display device, finds the headset's connector, and takes the display through
+`VK_EXT_acquire_drm_display`. Horizon OS gives apps no DRM device, and the
+guest shares the host's `/dev`. `libs2q_drm.so` (`layer/src/drm_*`) stands in
+for one. It does not touch the kernel or the host.
+
+- **Loading.** The session preloads it (`LD_PRELOAD`) into SteamVR's
+  processes. It is inert except in those named by `S2Q_DRM_PROCESS`
+  (`vrcompositor` and `vrserver`). A preloaded library that does not load
+  stops every process it is in, so the session first starts a program with
+  it. If that fails, the session logs why and leaves it out. Then
+  `s2q-drm-probe` looks at the device through the kernel interface alone, in
+  a process the stand-in is active in. Its one line goes into the session
+  log: the node, the driver, the connector and its mode, and the vblank
+  interval.
+- **Files.** In an active process it writes a small tree under `/tmp`:
+  - `/dev/dri/card0` and `renderD128`;
+  - `/dev/char/226:*`;
+  - a platform device in `/sys/devices/platform/s2q-display`, with its
+    `drm/` directory, connector files and `uevent`;
+  - `/sys/class/drm` and `/sys/dev/char/226:*`.
+
+  The library hooks libc's file calls: `open`, `stat` and `statx`, `access`,
+  `readlink`, `realpath`, `opendir`, `scandir`, `glob`, `fopen` and `inotify`.
+  Those paths go to the tree, so libdrm's device discovery finds a platform
+  device with a primary and a render node. `stat` reports the nodes as
+  character devices 226:0 and 226:128.
+- **The device.** Opening a node gives a descriptor of an emulated `msm`
+  device. The library answers its DRM ioctls the way the kernel does,
+  including the error codes and copy-out rules:
+  - one DSI connector, encoder, CRTC and primary plane;
+  - the immersive view's mode (both eyes side by side, at its refresh rate)
+    and an EDID with the driver's vendor and product IDs;
+  - legacy and atomic modesetting, with `IN_FORMATS` and out-fences;
+  - dumb buffers, PRIME import and export, and framebuffers;
+  - vblank waits and events, CRTC sequences and page flips, on the host's
+    display clock;
+  - master, leases and the render node.
+
+  Driver-specific ioctls fail, and the first few are logged.
+- **Vulkan.** In the same process, the capture layer reports the nodes'
+  numbers through `VK_EXT_physical_device_drm`. A compositor that matches its
+  GPU to the DRM device finds the Turnip device. `vkGetDrmDisplayEXT` on the
+  device's descriptor gives the layer's virtual display.
+
+What `vrcompositor` does with the device goes to `drm.log`:
+- every ioctl it uses, once;
+- each capability it asks about;
+- its modesets, its first framebuffers and atomic commits;
+- leases;
+- DRM calls on descriptors that are not the stand-in's.
+
+If it presents through `VK_KHR_display`, the capture layer has its frames. If
+it flips framebuffers itself, the log shows which, and the next step is to
+capture them there.
+
 ## Legal and safety notes
 
 - No Valve files are in this repository, the APK, or CI artifacts. The SteamVR

@@ -12,6 +12,8 @@ import java.io.File
  *   session/s2q-session   the session script PRoot starts
  *   session/noop          replaces SteamOS's Steam-deleting health checks
  *   driver/steam2quest    the SteamVR driver (built by CI for linuxarm64)
+ *   layer/                the compositor capture layer and the stand-in
+ *                         display (libs2q_drm.so)
  *
  * The copy is redone whenever the app is updated.
  */
@@ -25,6 +27,7 @@ object GuestAssets {
 
         File(overlay, "session").deleteRecursively()
         File(overlay, "driver").deleteRecursively()
+        File(overlay, "layer").deleteRecursively()
         val copied = copyTree(context, ROOT, overlay)
         stamp.writeText(version)
         Log.i(S2q.TAG, "guest assets: copied $copied files to $overlay")

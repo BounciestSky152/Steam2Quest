@@ -11,12 +11,16 @@ Inside that userland, SteamVR sees the Quest as its headset. A SteamVR driver
 reports the Quest's head tracking, Touch controllers and display, and the
 app's OpenXR view shows what SteamVR renders.
 
-> **Status: early, untested on a headset.** Every piece now exists and is
-> tested as far as it can be without a Quest: the image tool, bridge, SteamVR
-> driver, PRoot for Android, the compositor capture layer, a KGSL Turnip build
-> and the app itself. **Nothing has run on a headset yet.** What the Frame's
-> SteamVR does under PRoot on Horizon OS is still unknown. See
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: early.** Every piece now exists and is tested as far as it can be
+> without a Quest: the image tool, bridge, SteamVR driver, PRoot for Android,
+> the compositor capture layer, the stand-in display, a KGSL Turnip build and
+> the app itself. On a Quest 3 so far:
+> - the runtime installs and PRoot runs;
+> - Turnip sees the GPU;
+> - the bridge carries head and controller tracking;
+> - Steam unpacks.
+>
+> **SteamVR has not shown a frame yet.** See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Bring your own image
 

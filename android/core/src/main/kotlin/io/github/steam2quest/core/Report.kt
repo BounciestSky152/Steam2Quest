@@ -6,10 +6,10 @@ import java.nio.file.Path
 
 /**
  * One text file with what is needed to see what a session did: the session
- * log, the compositor capture log, SteamVR's logs, what s2q-frame-facts read
- * from SteamVR's binaries, and the app's own log. The app's "Save report"
- * button writes it to Download, so `adb pull` gets all of it in one go. Every
- * section starts with a line `===== <name>`.
+ * log, the compositor capture log, the stand-in display's log, SteamVR's
+ * logs, what s2q-frame-facts read from SteamVR's binaries, and the app's own
+ * log. The app's "Save report" button writes it to Download, so `adb pull`
+ * gets all of it in one go. Every section starts with a line `===== <name>`.
  */
 object Report {
     const val FILE_NAME = "steam2quest-report.txt"
@@ -31,8 +31,9 @@ object Report {
         val logs = layout.logs
         section(layout.sessionLog, "session.log", SESSION_LINES)
         section(logs.resolve("capture.log"), "capture.log", LOG_LINES)
+        section(logs.resolve("drm.log"), "drm.log", LOG_LINES)
         for (f in files(logs.resolve("steamvr"))) section(f, "steamvr/${f.fileName}", LOG_LINES)
-        val listed = setOf(layout.sessionLog.fileName.toString(), "session.log.1", "capture.log", FACTS)
+        val listed = setOf(layout.sessionLog.fileName.toString(), "session.log.1", "capture.log", "drm.log", FACTS)
         for (f in files(logs)) {
             val name = f.fileName.toString()
             // .part: a file still being written.

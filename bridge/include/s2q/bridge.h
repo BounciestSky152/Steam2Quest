@@ -43,10 +43,14 @@ extern "C" {
 #define S2Q_BRIDGE_DEFAULT_SOCKET "/run/steam2quest/bridge.sock"
 #define S2Q_BRIDGE_SOCKET_ENV "S2Q_BRIDGE_SOCKET"
 
-/* EDID identity the HMD reports, so a compositor capture layer can recognise
- * the virtual display SteamVR's compositor asks for ("S2Q", product 0x5133). */
-#define S2Q_EDID_VENDOR_ID 0x4E51 /* PNP id "S2Q" */
-#define S2Q_EDID_PRODUCT_ID 0x5133
+/* EDID identity the HMD reports (Prop_EdidVendorID/ProductID) and the
+ * stand-in display's EDID carries, so SteamVR's compositor recognises that
+ * display as the headset's. Both values read the same in either byte order:
+ * SteamVR appears to read the vendor bytes little-endian (the Vive's "HVR",
+ * bytes 22 D2, is reported as 0xD222), and this way it can't matter.
+ * 0x4E4E is the PNP id "SRN". */
+#define S2Q_EDID_VENDOR_ID 0x4E4E
+#define S2Q_EDID_PRODUCT_ID 0x5151
 
 #define S2Q_HAND_LEFT 0u
 #define S2Q_HAND_RIGHT 1u

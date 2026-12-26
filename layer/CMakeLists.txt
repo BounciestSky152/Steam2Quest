@@ -43,14 +43,39 @@ target_link_options(VkLayer_s2q_capture PRIVATE
 set_target_properties(VkLayer_s2q_capture PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR})
 add_custom_command(TARGET VkLayer_s2q_capture POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/VkLayer_s2q_capture.json ${S2Q_LAYER_DIR}/)
-install(DIRECTORY ${S2Q_LAYER_DIR}/ DESTINATION layer)
+
+# The stand-in display: a DRM/KMS device for vrcompositor, which the guest
+# preloads (LD_PRELOAD) into SteamVR. Only the libc functions it answers for
+# are exported.
+add_library(s2q_drm SHARED src/drm_hooks.c src/drm_device.cpp)
+target_link_libraries(s2q_drm PRIVATE s2q_bridge ${CMAKE_DL_LIBS})
+target_compile_options(s2q_drm PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+# _FORTIFY_SOURCE would turn the definitions of open, readlink, realpath...
+# into its inline wrappers.
+set_source_files_properties(src/drm_hooks.c PROPERTIES COMPILE_OPTIONS "-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=0;-Wno-nonnull-compare")
+find_package(Threads REQUIRED)
+target_link_libraries(s2q_drm PRIVATE Threads::Threads)
+target_link_options(s2q_drm PRIVATE
+  -static-libstdc++ -static-libgcc
+  -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/drm_exports.map
+  -Wl,--no-undefined)
+set_target_properties(s2q_drm PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR})
+
+# What a program sees of the stand-in display, through the kernel's interface
+# alone: the session's check of it in the guest, and the stand-in
+# vrcompositor of the PRoot integration test.
+add_executable(s2q-drm-probe src/drm_probe.c)
+target_compile_options(s2q-drm-probe PRIVATE -Wall -Wextra)
+set_target_properties(s2q-drm-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)
+
+install(DIRECTORY ${S2Q_LAYER_DIR}/ DESTINATION layer USE_SOURCE_PERMISSIONS)
 
 option(S2Q_LAYER_TESTS "Build the layer test (needs the Vulkan loader; runs on lavapipe)" ON)
 if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
   find_package(Vulkan REQUIRED)
   add_executable(capture_test tests/capture_test.cpp)
   target_link_libraries(capture_test PRIVATE s2q_bridge Vulkan::Vulkan)
-  add_dependencies(capture_test VkLayer_s2q_capture)
+  add_dependencies(capture_test VkLayer_s2q_capture s2q_drm)
 
   # The test installs the layer as an implicit layer in a private
   # XDG_DATA_HOME, the way the guest session does.
@@ -67,8 +92,42 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
     message(FATAL_ERROR "the layer test needs lavapipe (mesa-vulkan-drivers); or pass -DS2Q_LAYER_TESTS=OFF")
   endif()
   enable_testing()
+
+  # The stand-in display, through real libdrm (apt install libdrm-dev).
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
+  # Linked with the library, which then comes before libdrm and libc the way
+  # LD_PRELOAD puts it; this one also runs under the sanitizers.
+  add_executable(drm_test tests/drm_test.cpp)
+  target_link_libraries(drm_test PRIVATE -Wl,--no-as-needed s2q_drm -Wl,--as-needed
+                        s2q_bridge PkgConfig::LIBDRM ${CMAKE_DL_LIBS})
+  add_test(NAME stand_in_display COMMAND drm_test)
+  set_tests_properties(stand_in_display PROPERTIES TIMEOUT 60)
+  # Without it, loaded with LD_PRELOAD as in the guest. A sanitizer's runtime
+  # must come first, so that build skips this one.
+  if(NOT CMAKE_CXX_FLAGS MATCHES "sanitize" AND NOT CMAKE_C_FLAGS MATCHES "sanitize")
+    add_executable(drm_test_preload tests/drm_test.cpp)
+    target_link_libraries(drm_test_preload PRIVATE s2q_bridge PkgConfig::LIBDRM ${CMAKE_DL_LIBS})
+    add_dependencies(drm_test_preload s2q_drm)
+    add_test(NAME stand_in_display_preload COMMAND drm_test_preload)
+    set_tests_properties(stand_in_display_preload PROPERTIES
+      TIMEOUT 60 ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:s2q_drm>")
+    # The check the session runs in the guest, without a bridge: the
+    # headset's display at its defaults.
+    add_test(NAME stand_in_display_probe COMMAND s2q-drm-probe)
+    set_tests_properties(stand_in_display_probe PROPERTIES TIMEOUT 30
+      ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:s2q_drm>;S2Q_DRM_PROCESS=s2q-drm-probe;S2Q_BRIDGE_SOCKET=${CMAKE_BINARY_DIR}/no-bridge.sock"
+      PASS_REGULAR_EXPRESSION "/dev/dri/card0: 226:0, msm 1\\.12\\.0; DSI-1 connected, 3360x1760 at 90\\.00 Hz; vblank every [0-9.]+ ms")
+  endif()
+
   add_test(NAME capture_layer COMMAND capture_test)
-  set_tests_properties(capture_layer PROPERTIES
-    TIMEOUT 120
-    ENVIRONMENT "XDG_DATA_HOME=${S2Q_TEST_XDG};VK_DRIVER_FILES=${S2Q_LAVAPIPE_ICD};VK_ICD_FILENAMES=${S2Q_LAVAPIPE_ICD};S2Q_CAPTURE=1")
+  set(S2Q_CAPTURE_ENV "XDG_DATA_HOME=${S2Q_TEST_XDG};VK_DRIVER_FILES=${S2Q_LAVAPIPE_ICD};VK_ICD_FILENAMES=${S2Q_LAVAPIPE_ICD};S2Q_CAPTURE=1")
+  set_tests_properties(capture_layer PROPERTIES TIMEOUT 120 ENVIRONMENT "${S2Q_CAPTURE_ENV}")
+  # Again with the stand-in display preloaded, as in the guest: the layer and
+  # a real Vulkan driver under its hooks, and the DRM nodes the layer reports.
+  if(NOT CMAKE_CXX_FLAGS MATCHES "sanitize" AND NOT CMAKE_C_FLAGS MATCHES "sanitize")
+    add_test(NAME capture_layer_stand_in COMMAND capture_test)
+    set_tests_properties(capture_layer_stand_in PROPERTIES TIMEOUT 120
+      ENVIRONMENT "${S2Q_CAPTURE_ENV};LD_PRELOAD=$<TARGET_FILE:s2q_drm>;S2Q_DRM_PROCESS=capture_test")
+  endif()
 endif()

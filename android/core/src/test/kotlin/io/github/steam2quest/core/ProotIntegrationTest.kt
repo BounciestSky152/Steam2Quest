@@ -21,21 +21,24 @@ import kotlin.test.fail
  *
  * Needs (CI sets them up, see .github/workflows/build.yml):
  *   S2Q_TEST_PROOT   directory with `proot` and `loader` (build-proot.sh --host)
- *   S2Q_TEST_ROOTFS  a rootfs from make-test-rootfs.sh
+ *   S2Q_TEST_ROOTFS  a rootfs from make-test-rootfs.sh --compositor s2q-drm-probe
  *   S2Q_TEST_TOOLS   directory with static `s2q-bridge-sim` and `s2q-bridge-probe`
+ *   S2Q_TEST_LAYER   the layer build's output directory, with `libs2q_drm.so`
+ *                    and `bin/s2q-drm-probe` for the host
  * Skipped otherwise.
  */
 class ProotIntegrationTest {
     private val prootDir = System.getenv("S2Q_TEST_PROOT")
     private val rootfsDir = System.getenv("S2Q_TEST_ROOTFS")
     private val toolsDir = System.getenv("S2Q_TEST_TOOLS")
+    private val layerDir = System.getenv("S2Q_TEST_LAYER")
     private lateinit var tmp: Path
     private var sim: Process? = null
 
     @Before
     fun setUp() {
-        assumeTrue("S2Q_TEST_PROOT, S2Q_TEST_ROOTFS and S2Q_TEST_TOOLS not set",
-            prootDir != null && rootfsDir != null && toolsDir != null)
+        assumeTrue("S2Q_TEST_PROOT, S2Q_TEST_ROOTFS, S2Q_TEST_TOOLS and S2Q_TEST_LAYER not set",
+            prootDir != null && rootfsDir != null && toolsDir != null && layerDir != null)
         tmp = Files.createTempDirectory("s2q-proot")
     }
 
@@ -69,6 +72,11 @@ class ProotIntegrationTest {
         Files.createDirectories(layout.overlay.resolve("bin"))
         Files.copy(Paths.get(toolsDir!!, "s2q-bridge-probe"), layout.overlay.resolve("bin/s2q-bridge-probe"))
         layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
+        // The stand-in display, built for the host.
+        Files.createDirectories(layout.overlay.resolve("layer/bin"))
+        Files.copy(Paths.get(layerDir!!, "libs2q_drm.so"), layout.overlay.resolve("layer/libs2q_drm.so"))
+        Files.copy(Paths.get(layerDir, "bin/s2q-drm-probe"), layout.overlay.resolve("layer/bin/s2q-drm-probe"))
+        layout.overlay.resolve("layer/bin/s2q-drm-probe").toFile().setExecutable(true)
 
         val selftest = layout.overlay.resolve("session/selftest")
         Files.write(selftest, SELFTEST.toByteArray())
@@ -77,9 +85,10 @@ class ProotIntegrationTest {
         Files.write(conf, ("S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\n" +
             "S2Q_PROBE_DELAY=1\n").toByteArray())
 
-        // The immersive view's side of the bridge.
+        // The immersive view's side of the bridge, with a display unlike the
+        // stand-in display's defaults (3360x1760 at 90 Hz).
         sim = ProcessBuilder(Paths.get(toolsDir, "s2q-bridge-sim").toString(),
-            "--socket", layout.bridgeSocket.toString(), "--seconds", "90")
+            "--socket", layout.bridgeSocket.toString(), "--seconds", "90", "--eye", "1200x1000", "--rate", "72")
             .redirectErrorStream(true).redirectOutput(tmp.resolve("sim.log").toFile()).start()
         waitFor { Files.exists(layout.bridgeSocket) }
 
@@ -137,8 +146,25 @@ class ProotIntegrationTest {
         assertTrue("vrserver has not loaded driver_steam2quest.so (or unloaded it)" in log, log)
         assertTrue(Regex("""processes in this app: [1-9]\d* \(with vrcompositor\)""").containsMatchIn(log), log)
         assertTrue(Regex("""vrcompositor started \(pid \d+\): """).containsMatchIn(log), log)
-        assertTrue("vrcompositor loaded: capture layer no; Vulkan drivers: none; also: none" in log, log)
         assertTrue(Regex("""vrcompositor environment: .*XDG_RUNTIME_DIR=/run/user/1000""").containsMatchIn(log), log)
+
+        // The stand-in display under PRoot. The session's check of it saw the
+        // immersive view's display (both eyes side by side) through the bridge.
+        assertTrue(Regex("""stand-in display: on for vrcompositor,vrserver \(log: /var/log/steam2quest/drm\.log\); """ +
+            """its test: /dev/dri/card0: 226:0, msm 1\.12\.0; DSI-1 connected, 2400x1000 at 72\.00 Hz; """ +
+            """vblank every [0-9.]+ ms""").containsMatchIn(log), log)
+        // It was preloaded into SteamVR, past the launcher scripts, into the
+        // stand-in vrcompositor (s2q-drm-probe, dynamically linked).
+        assertTrue("vrcompositor loaded: capture layer no; Vulkan drivers: none; also: libs2q_drm.so" in log, log)
+        assertTrue(Regex("""vrcompositor environment: .*LD_PRELOAD=/opt/steam2quest/layer/libs2q_drm\.so""")
+            .containsMatchIn(log), log)
+        // There it was active and gave the compositor the headset's display.
+        val drmLog = Files.readString(layout.logs.resolve("drm.log"))
+        println("===== drm.log\n$drmLog")
+        assertTrue("stand-in display active in vrcompositor" in drmLog, drmLog)
+        assertTrue(Regex("""opened /dev/dri/card0 as fd \d+ \(master\): headset on connector DSI-1, 2400x1000 at 72\.00 Hz""")
+            .containsMatchIn(drmLog), drmLog)
+        assertTrue("first WAIT_VBLANK -> ok" in drmLog, drmLog)
     }
 
     private fun run(vararg cmd: String) {

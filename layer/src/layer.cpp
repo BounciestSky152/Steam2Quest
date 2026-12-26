@@ -24,6 +24,7 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
@@ -177,6 +178,8 @@ struct InstanceData {
     DECL(GetPhysicalDeviceMemoryProperties);
     DECL(GetPhysicalDeviceFormatProperties);
     DECL(EnumerateDeviceExtensionProperties);
+    DECL(GetPhysicalDeviceProperties2);
+    DECL(GetPhysicalDeviceProperties2KHR);
     DECL(DestroySurfaceKHR);
     DECL(GetPhysicalDeviceSurfaceSupportKHR);
     DECL(GetPhysicalDeviceSurfaceCapabilitiesKHR);
@@ -898,15 +901,76 @@ VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDevicePresentRectanglesKHR(VkPhysicalD
                                                      : VK_ERROR_EXTENSION_NOT_PRESENT;
 }
 
+// ------------------------------------------------- the stand-in display
+
+// libs2q_drm.so, when the guest preloads it into this process, emulates the
+// headset's DRM device (/dev/dri/card0, see drm_device.cpp). The Vulkan side
+// of it is here: the device numbers VK_EXT_physical_device_drm reports, so a
+// compositor that matches its GPU to that device finds this one.
+struct StandIn {
+    bool active = false;
+    unsigned major = 0, primary = 0, render = 0;
+};
+
+const StandIn &StandInDisplay() {
+    static const StandIn s = [] {
+        StandIn r;
+        using Fn = int (*)(unsigned *, unsigned *, unsigned *);
+        if (auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "s2q_drm_stand_in")))
+            r.active = fn(&r.major, &r.primary, &r.render) == 1;
+        if (r.active) Log("the stand-in display is active: DRM nodes %u:%u and %u:%u", r.major, r.primary, r.major, r.render);
+        return r;
+    }();
+    return s;
+}
+
+void FillDrmProperties(VkPhysicalDeviceProperties2 *props) {
+    const StandIn &s = StandInDisplay();
+    if (!s.active || !props) return;
+    for (auto *p = static_cast<VkBaseOutStructure *>(props->pNext); p; p = p->pNext) {
+        if (p->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT) continue;
+        auto *drm = reinterpret_cast<VkPhysicalDeviceDrmPropertiesEXT *>(p);
+        drm->hasPrimary = VK_TRUE;
+        drm->hasRender = VK_TRUE;
+        drm->primaryMajor = s.major;
+        drm->primaryMinor = s.primary;
+        drm->renderMajor = s.major;
+        drm->renderMinor = s.render;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) Log("VK_EXT_physical_device_drm: reporting the stand-in display's nodes");
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *props) {
+    InstanceData *id = Inst(Key(pd));
+    auto fn = id->GetPhysicalDeviceProperties2 ? id->GetPhysicalDeviceProperties2 : id->GetPhysicalDeviceProperties2KHR;
+    if (fn) fn(pd, props);
+    FillDrmProperties(props);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *props) {
+    InstanceData *id = Inst(Key(pd));
+    auto fn = id->GetPhysicalDeviceProperties2KHR ? id->GetPhysicalDeviceProperties2KHR : id->GetPhysicalDeviceProperties2;
+    if (fn) fn(pd, props);
+    FillDrmProperties(props);
+}
+
 // Device extensions the layer implements, removed before the driver sees them
 // if the driver lacks them.
 const VkExtensionProperties kLayerDeviceExtensions[] = {
     {VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME, VK_EXT_DISPLAY_CONTROL_SPEC_VERSION},
 };
 
+std::vector<VkExtensionProperties> LayerDeviceExtensions() {
+    std::vector<VkExtensionProperties> ours(std::begin(kLayerDeviceExtensions), std::end(kLayerDeviceExtensions));
+    if (StandInDisplay().active)
+        ours.push_back({VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME, VK_EXT_PHYSICAL_DEVICE_DRM_SPEC_VERSION});
+    return ours;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer,
                                                                   uint32_t *count, VkExtensionProperties *props) {
-    std::vector<VkExtensionProperties> ours(std::begin(kLayerDeviceExtensions), std::end(kLayerDeviceExtensions));
+    std::vector<VkExtensionProperties> ours = LayerDeviceExtensions();
     auto copy = [](VkExtensionProperties *o, const VkExtensionProperties &s) { *o = s; };
     if (layer && !strcmp(layer, kLayerName)) return FillArray<VkExtensionProperties, VkExtensionProperties>(count, props, ours, copy);
     InstanceData *id = Inst(Key(pd));
@@ -1470,6 +1534,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
     LOAD_I(GetPhysicalDeviceMemoryProperties);
     LOAD_I(GetPhysicalDeviceFormatProperties);
     LOAD_I(EnumerateDeviceExtensionProperties);
+    LOAD_I(GetPhysicalDeviceProperties2);
+    LOAD_I(GetPhysicalDeviceProperties2KHR);
     LOAD_I(DestroySurfaceKHR);
     LOAD_I(GetPhysicalDeviceSurfaceSupportKHR);
     LOAD_I(GetPhysicalDeviceSurfaceCapabilitiesKHR);
@@ -1533,10 +1599,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
         driver_exts.resize(n);
         id->EnumerateDeviceExtensionProperties(phys, nullptr, &n, driver_exts.data());
     }
+    const std::vector<VkExtensionProperties> layer_exts = LayerDeviceExtensions();
     for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
         const char *e = info->ppEnabledExtensionNames[i];
         bool ours = false, driver_has = false;
-        for (const VkExtensionProperties &l : kLayerDeviceExtensions) ours |= !strcmp(e, l.extensionName);
+        for (const VkExtensionProperties &l : layer_exts) ours |= !strcmp(e, l.extensionName);
         for (auto &p : driver_exts) driver_has |= !strcmp(e, p.extensionName);
         if (!ours || driver_has) exts.push_back(e);
     }
@@ -1725,9 +1792,24 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     return d->next_gdpa(device, name_);
 }
 
+// vkGetPhysicalDeviceProperties2(KHR), wrapped for the stand-in display when
+// the next layer or the driver has it (next).
+PFN_vkVoidFunction PropertiesHook(InstanceData *id, const char *name_, PFN_vkVoidFunction next) {
+    if (!id->active || !next || !StandInDisplay().active) return next;
+    HOOK(GetPhysicalDeviceProperties2);
+    HOOK(GetPhysicalDeviceProperties2KHR);
+    return next;
+}
+
+bool IsPropertiesCall(const char *name) {
+    return !strcmp(name, "vkGetPhysicalDeviceProperties2") || !strcmp(name, "vkGetPhysicalDeviceProperties2KHR");
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetPhysicalDeviceProcAddr(VkInstance instance, const char *name_) {
     InstanceData *id = Inst(Key(instance));
     if (!id) return nullptr;
+    if (IsPropertiesCall(name_))
+        return PropertiesHook(id, name_, id->next_gpdpa ? id->next_gpdpa(instance, name_) : nullptr);
     if (id->active)
         if (PFN_vkVoidFunction f = InstanceHook(name_)) return f;
     return id->next_gpdpa ? id->next_gpdpa(instance, name_) : nullptr;
@@ -1743,6 +1825,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
     InstanceData *id = Inst(Key(instance));
     if (!id) return nullptr;
     if (!strcmp(name_, "vkDestroyDevice")) return reinterpret_cast<PFN_vkVoidFunction>(&DestroyDevice);
+    if (IsPropertiesCall(name_)) return PropertiesHook(id, name_, id->next_gipa(instance, name_));
     if (id->active) {
         if (PFN_vkVoidFunction f = InstanceHook(name_)) return f;
         // Device functions whose driver entry point may be missing are only

@@ -4,15 +4,24 @@
 # out the way the session script expects (/usr/bin/env, /etc/os-release, the
 # steamos user).
 #
-# Usage: make-test-rootfs.sh OUTDIR PROBE [BUSYBOX] [BASH]
+# Usage: make-test-rootfs.sh [--compositor PROGRAM] OUTDIR PROBE [BUSYBOX] [BASH]
 #   PROBE    a statically linked s2q-bridge-probe (cmake -DS2Q_STATIC_TOOLS=ON)
 #   BUSYBOX  a static busybox   (default /bin/busybox from Debian/Ubuntu busybox-static)
 #   BASH     a static bash      (default /bin/bash-static from bash-static)
+#   --compositor PROGRAM
+#            a dynamically linked program to be SteamVR's vrcompositor, run
+#            with --hold (s2q-drm-probe), with the host's C library: what the
+#            session preloads into SteamVR then loads in it
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
-out=${1:?usage: make-test-rootfs.sh OUTDIR PROBE [BUSYBOX] [BASH]}
+compositor=""
+if [ "${1:-}" = --compositor ]; then
+    compositor=${2:?--compositor needs a program}
+    shift 2
+fi
+out=${1:?usage: make-test-rootfs.sh [--compositor PROGRAM] OUTDIR PROBE [BUSYBOX] [BASH]}
 probe=${2:?need a static s2q-bridge-probe}
 busybox=${3:-/bin/busybox}
 bash_bin=${4:-/bin/bash-static}
@@ -73,7 +82,7 @@ cat > "$vr/vrserver" <<'EOF'
 mkdir -p /var/log/steam2quest/steamvr
 echo "stand-in vrserver: driver steam2quest loaded, HMD activated (args: $*)" >> /var/log/steam2quest/steamvr/vrserver.txt
 # As the real one does once a headset is active.
-cd "$(dirname "$0")" && ./vrcompositor </dev/null >/dev/null 2>&1 &
+cd "$(dirname "$0")" && ./vrcompositor --hold </dev/null >/dev/null 2>&1 &
 while :; do sleep 1; done
 EOF
 cat > "$vr/vrcompositor" <<'EOF'
@@ -95,5 +104,20 @@ echo "stand-in vrcmd: no vrserver, and a background app does not start one"
 exit 255
 EOF
 chmod 755 "$vr/vrstartup" "$vr/vrserver" "$vr/vrcompositor" "$vr/vrcmd"
+
+if [ -n "$compositor" ]; then
+    file -L "$compositor" | grep -q 'dynamically linked' || { echo "$compositor is not dynamically linked" >&2; exit 1; }
+    install -m755 "$compositor" "$vr/vrcompositor"
+    # The host's C library at the host's paths: its dynamic loader, libc and
+    # libm, for the compositor and for libraries preloaded into it.
+    interp=$(readelf -l "$compositor" | sed -n 's/.*program interpreter: \(.*\)\]$/\1/p')
+    libc=$(ldd "$compositor" | awk '$1 == "libc.so.6" { print $3 }')
+    [ -n "$interp" ] && [ -n "$libc" ] || { echo "no C library found for $compositor" >&2; exit 1; }
+    for f in "$interp" "$libc" "${libc%/*}/libm.so.6"; do
+        mkdir -p "$out${f%/*}"
+        cp -L "$f" "$out$f"
+    done
+    echo "vrcompositor: $compositor, with $interp, $libc and libm.so.6"
+fi
 
 echo "test rootfs in $out ($(du -sh "$out" | cut -f1))"
