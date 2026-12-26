@@ -233,11 +233,13 @@ imported by Turnip-KGSL, with GPU fences instead of slot states.
 
 ## The stand-in display
 
-The Frame's `vrcompositor` owns its panels through DRM/KMS: it opens the
-display device, finds the headset's connector, and takes the display through
-`VK_EXT_acquire_drm_display`. Horizon OS gives apps no DRM device, and the
-guest shares the host's `/dev`. `libs2q_drm.so` (`layer/src/drm_*`) stands in
-for one. It does not touch the kernel or the host.
+The Frame's `vrcompositor` most likely owns its panels through DRM/KMS. It
+would open the display device, find the headset's connector, and take the
+display through `VK_EXT_acquire_drm_display`. That is inferred, not yet seen:
+`drm.log` and `frame-facts.txt` from a headset run will show it. Horizon OS
+gives apps no DRM device, and the guest shares the host's `/dev`.
+`libs2q_drm.so` (`layer/src/drm_*`) stands in for one. It does not touch the
+kernel or the host.
 
 - **Loading.** The session preloads it (`LD_PRELOAD`) into SteamVR's
   processes. It is inert except in those named by `S2Q_DRM_PROCESS`
