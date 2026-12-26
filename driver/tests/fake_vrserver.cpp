@@ -440,7 +440,20 @@ int main(int argc, char **argv) {
     t.hands[0].buttons = S2Q_BTN_MENU;
     bridge.PublishTracking(t);
 
-    CHECK(WaitFor([] { return g_devices[2].pose_updates > 0 && g_devices[0].pose_updates > 0; }));
+    // Until this sample has reached SteamVR: the driver may have sent poses
+    // before it (not tracking yet), so a pose update alone is not enough.
+    CHECK(WaitFor([] {
+        const Component *trigger = FindComponent(2, "/input/trigger/value");
+        const Component *a = FindComponent(2, "/input/a/click");
+        const Component *menu = FindComponent(1, "/input/system/click");
+        const Component *proximity = FindComponent(0, "/proximity");
+        const auto &hp = g_devices[0].pose;
+        const auto &rp = g_devices[2].pose;
+        return hp.poseIsValid && Near(hp.vecPosition[1], 1.65) && rp.poseIsValid && Near(rp.vecPosition[1], 1.1) &&
+               trigger && Near(trigger->value, 0.75) && a && a->value == 1.0f && menu && menu->value == 1.0f &&
+               proximity && proximity->value == 1.0f &&
+               Near(ValueProp<float>(2, vr::Prop_DeviceBatteryPercentage_Float), 0.5f);
+    }));
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         const auto &hp = g_devices[0].pose;
