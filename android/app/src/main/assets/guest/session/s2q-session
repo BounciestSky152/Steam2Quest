@@ -13,6 +13,7 @@
 #   S2Q_VRSERVER_DIRECT=1       (start vrserver --keepalive itself, not vrstartup)
 #   S2Q_DISPLAY_MODE=window     (SteamVR extended mode; default direct)
 #   S2Q_DRM=0                   (no stand-in display for vrcompositor)
+#   S2Q_DRM_PRELOAD=global      (preload it through /etc/ld.so.preload too)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -25,11 +26,15 @@ CONF="$HOME/.config/steam2quest/session.conf"
 log() { printf '[s2q-session %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
 pids=()
+# The guest's global preload list, if this session wrote it (S2Q_DRM_PRELOAD).
+GLOBAL_PRELOAD=/etc/ld.so.preload
+wrote_preload=0
 cleanup() {
     log "stopping"
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
     sleep 1
     for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null; done
+    if [ "$wrote_preload" = 1 ]; then rm -f "$GLOBAL_PRELOAD"; fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
@@ -169,8 +174,12 @@ fi
 # the immersive view's mode.
 DRM_PRELOAD=""
 drm_lib="$S2Q/layer/libs2q_drm.so"
-# Its files, left behind by processes that crashed.
+# Its files, left behind by processes that crashed, and a global preload list
+# that an earlier session wrote and could not remove.
 find /tmp -maxdepth 1 -name 's2q-drm-*' -exec rm -r {} + 2>/dev/null
+if [ -f "$GLOBAL_PRELOAD" ] && [ "$(cat "$GLOBAL_PRELOAD" 2>/dev/null)" = "$drm_lib" ]; then
+    rm -f "$GLOBAL_PRELOAD"
+fi
 if [ "${S2Q_DRM:-1}" = 0 ]; then
     log "stand-in display: off (S2Q_DRM=0)"
 elif [ ! -f "$drm_lib" ]; then
@@ -198,6 +207,20 @@ else
         DRM_PRELOAD="$drm_lib"
         log "stand-in display: on for ${S2Q_DRM_PROCESS:-vrcompositor,vrserver} (log: $S2Q_DRM_LOG); its test: ${drm_test:-no output}"
         [ "$drm_rc" = 0 ] || log "stand-in display: its test failed (status $drm_rc), so vrcompositor will likely not find it either"
+    fi
+fi
+# If SteamVR starts vrcompositor without its own environment, LD_PRELOAD does
+# not reach it. S2Q_DRM_PRELOAD=global also lists the library in the guest's
+# /etc/ld.so.preload, for every process the guest starts, until the session
+# ends.
+if [ -n "$DRM_PRELOAD" ] && [ "${S2Q_DRM_PRELOAD:-}" = global ]; then
+    if [ -e "$GLOBAL_PRELOAD" ]; then
+        log "stand-in display: $GLOBAL_PRELOAD exists already, so it is preloaded through the environment only"
+    elif printf '%s\n' "$DRM_PRELOAD" > "$GLOBAL_PRELOAD" 2>/dev/null; then
+        wrote_preload=1
+        log "stand-in display: also preloaded through $GLOBAL_PRELOAD (S2Q_DRM_PRELOAD=global)"
+    else
+        log "stand-in display: could not write $GLOBAL_PRELOAD, so it is preloaded through the environment only"
     fi
 fi
 

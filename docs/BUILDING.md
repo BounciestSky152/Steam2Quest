@@ -266,6 +266,7 @@ S2Q_CAPTURE=0                    # don't install the compositor capture layer
 S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
 S2Q_DRM=0                        # don't preload the stand-in display into SteamVR
+S2Q_DRM_PRELOAD=global           # also preload it through the guest's /etc/ld.so.preload (see below)
 S2Q_DRM_PROCESS=vrcompositor     # the processes it acts in (default vrcompositor,vrserver; "*": any)
 S2Q_DRM_CONNECTOR=DP             # its connector type: DSI (default), DP, HDMI-A, eDP or Virtual
 S2Q_DRM_DRIVER=msm               # the driver name it reports
@@ -298,6 +299,13 @@ Stop and start the session for a change to apply.
 The capture layer logs to `files/logs/capture.log` (`/var/log/steam2quest`
 in the guest), next to `session.log`. The stand-in display logs to
 `files/logs/drm.log`. That file starts empty at each session.
+
+The session preloads the stand-in display through the environment
+(`LD_PRELOAD`) of the SteamVR tools it starts. If `vrcompositor environment:`
+lacks `LD_PRELOAD`, SteamVR started vrcompositor with an environment of its
+own. Then set `S2Q_DRM_PRELOAD=global`: the session also lists the library in
+the guest's `/etc/ld.so.preload`, for every process, and removes it when the
+session ends.
 
 The SteamVR driver's `displayMode` setting chooses how `vrcompositor` reaches
 the headset:

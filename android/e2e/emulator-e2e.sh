@@ -145,7 +145,7 @@ adb shell rm -f "$report_file" 2>/dev/null || true
 start --ez s2q.save_report true
 wait_until 60 "the report" sh -c "adb shell cat $report_file | grep -q '^===== app log'"
 report=$(adb shell cat "$report_file" | tr -d '\r')
-for want in "^build: $build" '^===== session.log' 'CHECK done=yes' '^===== steamvr/vrserver.txt' '^===== app log'; do
+for want in "^build: $build" '^===== session.log' 'CHECK done=yes' '^===== drm.log' '^===== steamvr/vrserver.txt' '^===== app log'; do
     printf '%s\n' "$report" | grep -q "$want" || fail "the report lacks '$want'"
 done
 echo "ok: report ($(printf '%s\n' "$report" | wc -l) lines)"
