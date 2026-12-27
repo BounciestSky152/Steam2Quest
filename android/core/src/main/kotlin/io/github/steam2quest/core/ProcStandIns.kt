@@ -29,6 +29,7 @@ object ProcStandIns {
         "/proc/vmstat",
         "/proc/sys/kernel/cap_last_cap",
         "/proc/sys/fs/inotify/max_user_watches",
+        "/proc/sys/kernel/pid_max",
     )
 
     /** What the stand-ins say about this device. */
@@ -88,9 +89,15 @@ object ProcStandIns {
             "/proc/vmstat" -> vmstat(facts.memFreeKb)
             "/proc/sys/kernel/cap_last_cap" -> "${capLastCap(facts.kernelRelease)}\n"
             "/proc/sys/fs/inotify/max_user_watches" -> "8192\n"
+            // The most a 64-bit kernel allows, so never below the real limit:
+            // a program may take a process ID above it for a bad one.
+            "/proc/sys/kernel/pid_max" -> "$PID_MAX_LIMIT\n"
             else -> throw IllegalArgumentException("no stand-in for $guest")
         }
     }
+
+    /** PID_MAX_LIMIT on 64-bit kernels. */
+    const val PID_MAX_LIMIT = 4_194_304
 
     /** USER_HZ: /proc/stat counts time in 1/100 s. */
     private const val HZ = 100

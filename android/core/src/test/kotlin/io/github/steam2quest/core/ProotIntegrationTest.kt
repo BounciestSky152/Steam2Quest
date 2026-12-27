@@ -101,6 +101,7 @@ class ProotIntegrationTest {
         check("cpus", "${STAND_IN_FACTS.cpus}")
         check("uptime", "1000.00")
         check("caplastcap", "40")
+        check("pidmax", "${ProcStandIns.PID_MAX_LIMIT}")
         // The session's own run of it, at its start.
         assertTrue(Regex("""guest environment: \d+ of \d+ work.* \(env-check\.txt has each\)""").containsMatchIn(log), log)
         assertTrue(Files.readString(layout.logs.resolve("env-check.txt")).contains(Regex("""(?m)^sysv-shm +ok """)))
@@ -331,6 +332,7 @@ class ProotIntegrationTest {
             echo "CHECK cpus=${'$'}(grep -c '^cpu[0-9]' /proc/stat)"
             echo "CHECK uptime=${'$'}(cut -d' ' -f1 /proc/uptime)"
             echo "CHECK caplastcap=${'$'}(cat /proc/sys/kernel/cap_last_cap)"
+            echo "CHECK pidmax=${'$'}(cat /proc/sys/kernel/pid_max)"
             sleep 3  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
             echo "CHECK done=yes"
         """.trimIndent() + "\n"

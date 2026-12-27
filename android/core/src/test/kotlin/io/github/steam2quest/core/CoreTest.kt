@@ -332,6 +332,7 @@ class CoreTest {
         assertEquals(39, ProcStandIns.capLastCap("5.8.1"))
         assertEquals(40, ProcStandIns.capLastCap("6.1.0"))
         assertEquals(40, ProcStandIns.capLastCap("unknown"))
+        assertEquals("4194304\n", ProcStandIns.content("/proc/sys/kernel/pid_max", facts))
         val load = ProcStandIns.content("/proc/loadavg", facts).trim().split(' ')
         assertEquals(5, load.size)
 

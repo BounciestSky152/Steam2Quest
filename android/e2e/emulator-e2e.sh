@@ -99,6 +99,7 @@ echo "CHECK proc=$(cat /proc/self/status | grep -c '^Pid:')"
 echo "CHECK kernel=$(uname -m)"
 echo "CHECK procstat=$(grep -c '^cpu[0-9]' /proc/stat)"
 echo "CHECK btime=$(awk '$1 == "btime" { print $2 }' /proc/stat)"
+echo "CHECK pidmax=$(cat /proc/sys/kernel/pid_max 2>&1)"
 if [ -x /home/steamos/s2q-env-check ]; then
     /home/steamos/s2q-env-check > /tmp/env-check.txt
     echo "CHECK envexit=$?"
@@ -157,6 +158,7 @@ case $prootline in *"/proc/stat "*) ;; *) fail "no stand-in for /proc/stat" ;; e
 procstat=$(printf '%s\n' "$log" | sed -n 's/^CHECK procstat=//p' | head -n1)
 [ "${procstat:-0}" -ge 1 ] || fail "the guest's /proc/stat has no CPU lines"
 check btime "$(as_app cat files/proc/stat | tr -d '\r' | awk '$1 == "btime" { print $2 }')"
+case $prootline in *"/proc/sys/kernel/pid_max"*) check pidmax 4194304 ;; esac
 # What works in the guest under Android's seccomp filter and SELinux.
 if [ -n "$env_check" ]; then
     check envexit 0
