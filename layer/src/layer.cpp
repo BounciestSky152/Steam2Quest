@@ -199,6 +199,15 @@ struct InstanceData {
     DECL(GetPhysicalDeviceSurfaceFormats2KHR);
     DECL(GetPhysicalDeviceSurfaceCapabilities2EXT);
     DECL(GetPhysicalDevicePresentRectanglesKHR);
+    // What can be shared with other processes, as asked when active.
+    DECL(GetPhysicalDeviceExternalSemaphoreProperties);
+    DECL(GetPhysicalDeviceExternalSemaphorePropertiesKHR);
+    DECL(GetPhysicalDeviceExternalFenceProperties);
+    DECL(GetPhysicalDeviceExternalFencePropertiesKHR);
+    DECL(GetPhysicalDeviceExternalBufferProperties);
+    DECL(GetPhysicalDeviceExternalBufferPropertiesKHR);
+    DECL(GetPhysicalDeviceImageFormatProperties2);
+    DECL(GetPhysicalDeviceImageFormatProperties2KHR);
 };
 
 struct QueueInfo {
@@ -269,6 +278,13 @@ struct DeviceData {
     DECL(ReleaseSwapchainImagesEXT);
     PFN_vkReleaseSwapchainImagesEXT ReleaseSwapchainImagesKHR = nullptr;  // the same call, promoted
     DECL(SetHdrMetadataEXT);
+    // Memory, semaphores and fences shared with other processes.
+    DECL(GetMemoryFdKHR);
+    DECL(GetMemoryFdPropertiesKHR);
+    DECL(ImportSemaphoreFdKHR);
+    DECL(GetSemaphoreFdKHR);
+    DECL(ImportFenceFdKHR);
+    DECL(GetFenceFdKHR);
 
     // The queue's family and lock, for queues we've seen.
     QueueInfo *Queue(VkQueue q) {
@@ -2002,6 +2018,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
     LOAD_I(GetPhysicalDeviceSurfaceFormats2KHR);
     LOAD_I(GetPhysicalDeviceSurfaceCapabilities2EXT);
     LOAD_I(GetPhysicalDevicePresentRectanglesKHR);
+    LOAD_I(GetPhysicalDeviceExternalSemaphoreProperties);
+    LOAD_I(GetPhysicalDeviceExternalSemaphorePropertiesKHR);
+    LOAD_I(GetPhysicalDeviceExternalFenceProperties);
+    LOAD_I(GetPhysicalDeviceExternalFencePropertiesKHR);
+    LOAD_I(GetPhysicalDeviceExternalBufferProperties);
+    LOAD_I(GetPhysicalDeviceExternalBufferPropertiesKHR);
+    LOAD_I(GetPhysicalDeviceImageFormatProperties2);
+    LOAD_I(GetPhysicalDeviceImageFormatProperties2KHR);
 #undef LOAD_I
     {
         std::lock_guard<std::mutex> lock(g_lock);
@@ -2311,6 +2335,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
     LOAD_D(WaitForPresentKHR);
     LOAD_D(ReleaseSwapchainImagesEXT);
     LOAD_D(SetHdrMetadataEXT);
+    LOAD_D(GetMemoryFdKHR);
+    LOAD_D(GetMemoryFdPropertiesKHR);
+    LOAD_D(ImportSemaphoreFdKHR);
+    LOAD_D(GetSemaphoreFdKHR);
+    LOAD_D(ImportFenceFdKHR);
+    LOAD_D(GetFenceFdKHR);
     d->ReleaseSwapchainImagesKHR =
         reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(gdpa(*device, "vkReleaseSwapchainImagesKHR"));
 #undef LOAD_D
@@ -2354,6 +2384,441 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     delete d;
 }
 
+// ---------------------------------------- sharing with other processes
+//
+// Games, gamescope and SteamVR's dashboard hand their pictures to the
+// compositor as memory shared between processes, with semaphores or fences
+// to say when they are done drawing. Turnip on KGSL shares memory as
+// dma-bufs, but semaphores and fences only as sync files, and timeline
+// semaphores not at all. What the process the layer is active in asks about,
+// creates, imports and exports goes to the log: each kind once, and failures
+// the first three times and then at each power of two.
+
+std::mutex g_sharing_lock;
+std::unordered_map<std::string, uint32_t> g_sharing_seen;
+
+void Sharing(const std::string &key, bool failed, const std::string &what) {
+    uint32_t n;
+    {
+        std::lock_guard<std::mutex> lock(g_sharing_lock);
+        n = ++g_sharing_seen[key];
+    }
+    if (n != 1 && !(failed && (n <= 3 || (n & (n - 1)) == 0))) return;
+    std::string times = n > 1 ? " (" + std::to_string(n) + " times)" : "";
+    Log("sharing: %s %s%s", program_invocation_short_name, what.c_str(), times.c_str());
+}
+
+const char *ResultName(VkResult r) {
+    switch (r) {
+        case VK_SUCCESS: return "VK_SUCCESS";
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
+        case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
+        case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+        case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
+        case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN";
+        default: return "VK_ERROR";
+    }
+}
+
+std::string Outcome(VkResult r) {
+    if (r == VK_SUCCESS) return "ok";
+    return std::string("failed: ") + ResultName(r) + " (" + std::to_string(static_cast<int>(r)) + ")";
+}
+
+// Handle types, as "opaque fd", "dma-buf", "sync fd" or "opaque fd+dma-buf".
+std::string HandleTypes(uint32_t types, const std::vector<std::pair<uint32_t, const char *>> &names) {
+    std::string out;
+    for (auto &n : names) {
+        if (!(types & n.first)) continue;
+        if (!out.empty()) out += "+";
+        out += n.second;
+        types &= ~n.first;
+    }
+    if (types) {
+        char hex[32];
+        snprintf(hex, sizeof hex, "%stype 0x%x", out.empty() ? "" : "+", types);
+        out += hex;
+    }
+    return out.empty() ? "nothing" : out;
+}
+
+std::string MemoryTypes(VkExternalMemoryHandleTypeFlags t) {
+    return HandleTypes(t, {{VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, "opaque fd"},
+                           {VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, "dma-buf"},
+                           {VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, "host allocation"},
+                           {VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT, "host mapping"},
+                           {VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID, "AHardwareBuffer"}});
+}
+
+std::string SemaphoreTypes(VkExternalSemaphoreHandleTypeFlags t) {
+    return HandleTypes(t, {{VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT, "opaque fd"},
+                           {VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, "sync fd"}});
+}
+
+std::string FenceTypes(VkExternalFenceHandleTypeFlags t) {
+    return HandleTypes(t, {{VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT, "opaque fd"},
+                           {VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, "sync fd"}});
+}
+
+std::string FormatName(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+        case VK_FORMAT_R8G8B8A8_SRGB: return "R8G8B8A8_SRGB";
+        case VK_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+        case VK_FORMAT_B8G8R8A8_SRGB: return "B8G8R8A8_SRGB";
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return "A8B8G8R8_UNORM_PACK32";
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return "A8B8G8R8_SRGB_PACK32";
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return "A2R10G10B10_UNORM_PACK32";
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "A2B10G10R10_UNORM_PACK32";
+        case VK_FORMAT_R16G16B16A16_SFLOAT: return "R16G16B16A16_SFLOAT";
+        case VK_FORMAT_R16G16B16A16_UNORM: return "R16G16B16A16_UNORM";
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return "B10G11R11_UFLOAT_PACK32";
+        case VK_FORMAT_R8_UNORM: return "R8_UNORM";
+        case VK_FORMAT_R8G8_UNORM: return "R8G8_UNORM";
+        case VK_FORMAT_D24_UNORM_S8_UINT: return "D24_UNORM_S8_UINT";
+        case VK_FORMAT_D32_SFLOAT: return "D32_SFLOAT";
+        case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: return "G8_B8R8_2PLANE_420_UNORM";
+        default: return "format " + std::to_string(static_cast<int>(f));
+    }
+}
+
+std::string Size(VkDeviceSize n) {
+    char out[32];
+    if (n >= (1u << 20)) snprintf(out, sizeof out, "%.1f MiB", n / 1048576.0);
+    else snprintf(out, sizeof out, "%llu KiB", static_cast<unsigned long long>((n + 1023) >> 10));
+    return out;
+}
+
+// What a capabilities query answered.
+std::string Answer(bool exportable, bool importable, bool dedicated_only = false) {
+    std::string out = exportable && importable ? "yes, exportable and importable"
+                      : exportable             ? "exportable only"
+                      : importable             ? "importable only"
+                                               : "no";
+    if ((exportable || importable) && dedicated_only) out += " (dedicated allocations only)";
+    return out;
+}
+
+// For a semaphore or fence that can't be shared on KGSL.
+std::string KgslSyncNote(bool opaque_or_timeline) {
+    if (!opaque_or_timeline || !OnKgsl()) return "";
+    return "; Turnip on KGSL shares semaphores and fences only as sync fds, and timeline semaphores not at all";
+}
+
+bool IsTimeline(const void *next) {
+    for (auto *p = static_cast<const VkBaseInStructure *>(next); p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+            return reinterpret_cast<const VkSemaphoreTypeCreateInfo *>(p)->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
+    return false;
+}
+
+template <typename T>
+const T *Find(const void *next, VkStructureType type) {
+    for (auto *p = static_cast<const VkBaseInStructure *>(next); p; p = p->pNext)
+        if (p->sType == type) return reinterpret_cast<const T *>(p);
+    return nullptr;
+}
+
+// The capabilities queries: physical-device functions, under both names.
+template <typename F>
+F Either(F first, F second) {
+    return first ? first : second;
+}
+
+void SemaphoreQuery(PFN_vkGetPhysicalDeviceExternalSemaphoreProperties next, VkPhysicalDevice phys,
+                    const VkPhysicalDeviceExternalSemaphoreInfo *info, VkExternalSemaphoreProperties *props) {
+    if (!next) {
+        props->exportFromImportedHandleTypes = props->compatibleHandleTypes = 0;
+        props->externalSemaphoreFeatures = 0;
+        return;
+    }
+    next(phys, info, props);
+    const bool timeline = IsTimeline(info->pNext);
+    const VkExternalSemaphoreFeatureFlags f = props->externalSemaphoreFeatures;
+    const std::string answer = Answer(f & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT,
+                                      f & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT);
+    const std::string what = std::string("asks whether ") + (timeline ? "timeline" : "binary") +
+                             " semaphores can be shared as " + SemaphoreTypes(info->handleType) + ": " + answer +
+                             (f ? "" : KgslSyncNote(true));
+    Sharing(what, false, what);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice phys,
+                                                                        const VkPhysicalDeviceExternalSemaphoreInfo *info,
+                                                                        VkExternalSemaphoreProperties *props) {
+    InstanceData *id = Inst(Key(phys));
+    SemaphoreQuery(id ? Either(id->GetPhysicalDeviceExternalSemaphoreProperties,
+                               id->GetPhysicalDeviceExternalSemaphorePropertiesKHR)
+                      : nullptr,
+                   phys, info, props);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceExternalSemaphorePropertiesKHR(
+    VkPhysicalDevice phys, const VkPhysicalDeviceExternalSemaphoreInfo *info, VkExternalSemaphoreProperties *props) {
+    InstanceData *id = Inst(Key(phys));
+    SemaphoreQuery(id ? Either(id->GetPhysicalDeviceExternalSemaphorePropertiesKHR,
+                               id->GetPhysicalDeviceExternalSemaphoreProperties)
+                      : nullptr,
+                   phys, info, props);
+}
+
+void FenceQuery(PFN_vkGetPhysicalDeviceExternalFenceProperties next, VkPhysicalDevice phys,
+                const VkPhysicalDeviceExternalFenceInfo *info, VkExternalFenceProperties *props) {
+    if (!next) {
+        props->exportFromImportedHandleTypes = props->compatibleHandleTypes = 0;
+        props->externalFenceFeatures = 0;
+        return;
+    }
+    next(phys, info, props);
+    const VkExternalFenceFeatureFlags f = props->externalFenceFeatures;
+    const std::string what = "asks whether fences can be shared as " + FenceTypes(info->handleType) + ": " +
+                             Answer(f & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT,
+                                    f & VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT) +
+                             (f ? "" : KgslSyncNote(true));
+    Sharing(what, false, what);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice phys,
+                                                                    const VkPhysicalDeviceExternalFenceInfo *info,
+                                                                    VkExternalFenceProperties *props) {
+    InstanceData *id = Inst(Key(phys));
+    FenceQuery(id ? Either(id->GetPhysicalDeviceExternalFenceProperties, id->GetPhysicalDeviceExternalFencePropertiesKHR)
+                  : nullptr,
+               phys, info, props);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice phys,
+                                                                       const VkPhysicalDeviceExternalFenceInfo *info,
+                                                                       VkExternalFenceProperties *props) {
+    InstanceData *id = Inst(Key(phys));
+    FenceQuery(id ? Either(id->GetPhysicalDeviceExternalFencePropertiesKHR, id->GetPhysicalDeviceExternalFenceProperties)
+                  : nullptr,
+               phys, info, props);
+}
+
+void BufferQuery(PFN_vkGetPhysicalDeviceExternalBufferProperties next, VkPhysicalDevice phys,
+                 const VkPhysicalDeviceExternalBufferInfo *info, VkExternalBufferProperties *props) {
+    if (!next) {
+        props->externalMemoryProperties = {};
+        return;
+    }
+    next(phys, info, props);
+    const VkExternalMemoryFeatureFlags f = props->externalMemoryProperties.externalMemoryFeatures;
+    const std::string what = "asks whether buffers can be shared as " + MemoryTypes(info->handleType) + ": " +
+                             Answer(f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT,
+                                    f & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                                    f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+    Sharing(what, false, what);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice phys,
+                                                                     const VkPhysicalDeviceExternalBufferInfo *info,
+                                                                     VkExternalBufferProperties *props) {
+    InstanceData *id = Inst(Key(phys));
+    BufferQuery(id ? Either(id->GetPhysicalDeviceExternalBufferProperties, id->GetPhysicalDeviceExternalBufferPropertiesKHR)
+                   : nullptr,
+                phys, info, props);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice phys,
+                                                                        const VkPhysicalDeviceExternalBufferInfo *info,
+                                                                        VkExternalBufferProperties *props) {
+    InstanceData *id = Inst(Key(phys));
+    BufferQuery(id ? Either(id->GetPhysicalDeviceExternalBufferPropertiesKHR, id->GetPhysicalDeviceExternalBufferProperties)
+                   : nullptr,
+                phys, info, props);
+}
+
+// Only queries for images to share are logged: the others are many.
+VkResult ImageQuery(PFN_vkGetPhysicalDeviceImageFormatProperties2 next, VkPhysicalDevice phys,
+                    const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *props) {
+    if (!next) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const VkResult r = next(phys, info, props);
+    auto *external = Find<VkPhysicalDeviceExternalImageFormatInfo>(
+        info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+    if (!external || !external->handleType) return r;
+    const char *tiling = info->tiling == VK_IMAGE_TILING_OPTIMAL                   ? "optimal-tiling"
+                         : info->tiling == VK_IMAGE_TILING_LINEAR                  ? "linear"
+                         : info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "DRM-modifier"
+                                                                                   : "other-tiling";
+    std::string answer;
+    if (r != VK_SUCCESS) {
+        answer = std::string("no (") + ResultName(r) + ")";
+    } else if (auto *ep = Find<VkExternalImageFormatProperties>(props->pNext,
+                                                                VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES)) {
+        const VkExternalMemoryFeatureFlags f = ep->externalMemoryProperties.externalMemoryFeatures;
+        answer = Answer(f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT, f & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                        f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+    } else {
+        answer = "supported";
+    }
+    const std::string what = "asks whether " + FormatName(info->format) + " " + tiling + " images can be shared as " +
+                             MemoryTypes(external->handleType) + ": " + answer;
+    Sharing(what, false, what);
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice phys,
+                                                                       const VkPhysicalDeviceImageFormatInfo2 *info,
+                                                                       VkImageFormatProperties2 *props) {
+    InstanceData *id = Inst(Key(phys));
+    return ImageQuery(id ? Either(id->GetPhysicalDeviceImageFormatProperties2, id->GetPhysicalDeviceImageFormatProperties2KHR)
+                         : nullptr,
+                      phys, info, props);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice phys,
+                                                                          const VkPhysicalDeviceImageFormatInfo2 *info,
+                                                                          VkImageFormatProperties2 *props) {
+    InstanceData *id = Inst(Key(phys));
+    return ImageQuery(id ? Either(id->GetPhysicalDeviceImageFormatProperties2KHR, id->GetPhysicalDeviceImageFormatProperties2)
+                         : nullptr,
+                      phys, info, props);
+}
+
+// What a dedicated allocation is for.
+std::string For(const void *next) {
+    auto *ded = Find<VkMemoryDedicatedAllocateInfo>(next, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+    if (!ded) return "";
+    return ded->image ? ", for an image" : ded->buffer ? ", for a buffer" : "";
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
+                                              const VkAllocationCallbacks *alloc, VkDeviceMemory *memory) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->AllocateMemory(device, info, alloc, memory);
+    auto *import_fd = Find<VkImportMemoryFdInfoKHR>(info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR);
+    auto *import_host =
+        Find<VkImportMemoryHostPointerInfoEXT>(info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    auto *exported = Find<VkExportMemoryAllocateInfo>(info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+    const bool shared = (import_fd && import_fd->handleType) || (import_host && import_host->handleType) ||
+                        (exported && exported->handleTypes);
+    if (!shared) return r;
+    const std::string size = Size(info->allocationSize) + For(info->pNext);
+    if (import_fd && import_fd->handleType) {
+        const std::string types = MemoryTypes(import_fd->handleType);
+        Sharing("import memory " + types + " " + std::to_string(r), r != VK_SUCCESS,
+                "imports memory as " + types + " (" + size + "): " + Outcome(r));
+    }
+    if (import_host && import_host->handleType) {
+        Sharing("import host memory " + std::to_string(r), r != VK_SUCCESS,
+                "imports host memory as " + MemoryTypes(import_host->handleType) + " (" + size + "): " + Outcome(r));
+    }
+    if (exported && exported->handleTypes) {
+        const std::string types = MemoryTypes(exported->handleTypes);
+        Sharing("export memory " + types + " " + std::to_string(r), r != VK_SUCCESS,
+                "allocates memory to share as " + types + " (" + size + "): " + Outcome(r));
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *info, int *fd) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->GetMemoryFdKHR(device, info, fd);
+    const std::string types = MemoryTypes(info->handleType);
+    Sharing("get memory fd " + types + " " + std::to_string(r), r != VK_SUCCESS,
+            "exports memory as " + types + ": " + Outcome(r));
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits type,
+                                                        int fd, VkMemoryFdPropertiesKHR *props) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->GetMemoryFdPropertiesKHR(device, type, fd, props);
+    const std::string types = MemoryTypes(type);
+    std::string outcome = Outcome(r);
+    if (r == VK_SUCCESS) {
+        char bits[48];
+        snprintf(bits, sizeof bits, " (memory types 0x%x)", props->memoryTypeBits);
+        outcome += bits;
+    }
+    Sharing("fd properties " + types + " " + std::to_string(r), r != VK_SUCCESS,
+            "checks " + types + " memory to import: " + outcome);
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+                                               const VkAllocationCallbacks *alloc, VkSemaphore *semaphore) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->CreateSemaphore(device, info, alloc, semaphore);
+    auto *exported = Find<VkExportSemaphoreCreateInfo>(info->pNext, VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
+    if (exported && exported->handleTypes) {
+        const bool timeline = IsTimeline(info->pNext);
+        const std::string types = SemaphoreTypes(exported->handleTypes);
+        const bool hard = timeline || (exported->handleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT);
+        Sharing(std::string("create semaphore ") + (timeline ? "timeline " : "binary ") + types + " " +
+                    std::to_string(r),
+                r != VK_SUCCESS,
+                std::string("creates a ") + (timeline ? "timeline" : "binary") + " semaphore to share as " + types +
+                    ": " + Outcome(r) + (r == VK_SUCCESS ? "" : KgslSyncNote(hard)));
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ImportSemaphoreFdKHR(VkDevice device, const VkImportSemaphoreFdInfoKHR *info) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->ImportSemaphoreFdKHR(device, info);
+    const std::string types = SemaphoreTypes(info->handleType);
+    const bool temporary = info->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+    Sharing("import semaphore " + types + (temporary ? " temporary " : " ") + std::to_string(r), r != VK_SUCCESS,
+            "imports a semaphore as " + types + (temporary ? " (temporarily)" : "") + ": " + Outcome(r) +
+                (r == VK_SUCCESS ? ""
+                                 : KgslSyncNote(info->handleType & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)));
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetSemaphoreFdKHR(VkDevice device, const VkSemaphoreGetFdInfoKHR *info, int *fd) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->GetSemaphoreFdKHR(device, info, fd);
+    const std::string types = SemaphoreTypes(info->handleType);
+    Sharing("get semaphore fd " + types + " " + std::to_string(r), r != VK_SUCCESS,
+            "exports a semaphore as " + types + ": " + Outcome(r) +
+                (r == VK_SUCCESS ? ""
+                                 : KgslSyncNote(info->handleType & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)));
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateFence(VkDevice device, const VkFenceCreateInfo *info,
+                                           const VkAllocationCallbacks *alloc, VkFence *fence) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->CreateFence(device, info, alloc, fence);
+    auto *exported = Find<VkExportFenceCreateInfo>(info->pNext, VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO);
+    if (exported && exported->handleTypes) {
+        const std::string types = FenceTypes(exported->handleTypes);
+        Sharing("create fence " + types + " " + std::to_string(r), r != VK_SUCCESS,
+                "creates a fence to share as " + types + ": " + Outcome(r) +
+                    (r == VK_SUCCESS ? ""
+                                     : KgslSyncNote(exported->handleTypes & VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT)));
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ImportFenceFdKHR(VkDevice device, const VkImportFenceFdInfoKHR *info) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->ImportFenceFdKHR(device, info);
+    const std::string types = FenceTypes(info->handleType);
+    const bool temporary = info->flags & VK_FENCE_IMPORT_TEMPORARY_BIT;
+    Sharing("import fence " + types + (temporary ? " temporary " : " ") + std::to_string(r), r != VK_SUCCESS,
+            "imports a fence as " + types + (temporary ? " (temporarily)" : "") + ": " + Outcome(r) +
+                (r == VK_SUCCESS ? "" : KgslSyncNote(info->handleType & VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT)));
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceFdKHR(VkDevice device, const VkFenceGetFdInfoKHR *info, int *fd) {
+    DeviceData *d = Dev(Key(device));
+    const VkResult r = d->GetFenceFdKHR(device, info, fd);
+    const std::string types = FenceTypes(info->handleType);
+    Sharing("get fence fd " + types + " " + std::to_string(r), r != VK_SUCCESS,
+            "exports a fence as " + types + ": " + Outcome(r) +
+                (r == VK_SUCCESS ? "" : KgslSyncNote(info->handleType & VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT)));
+    return r;
+}
+
 #define HOOK(name)                                                     \
     if (!strcmp(name_, "vk" #name)) return reinterpret_cast<PFN_vkVoidFunction>(&name)
 
@@ -2385,6 +2850,14 @@ PFN_vkVoidFunction InstanceHook(const char *name_) {
     HOOK(GetPhysicalDeviceSurfacePresentModesKHR);
     HOOK(GetPhysicalDevicePresentRectanglesKHR);
     HOOK(EnumerateDeviceExtensionProperties);
+    HOOK(GetPhysicalDeviceExternalSemaphoreProperties);
+    HOOK(GetPhysicalDeviceExternalSemaphorePropertiesKHR);
+    HOOK(GetPhysicalDeviceExternalFenceProperties);
+    HOOK(GetPhysicalDeviceExternalFencePropertiesKHR);
+    HOOK(GetPhysicalDeviceExternalBufferProperties);
+    HOOK(GetPhysicalDeviceExternalBufferPropertiesKHR);
+    HOOK(GetPhysicalDeviceImageFormatProperties2);
+    HOOK(GetPhysicalDeviceImageFormatProperties2KHR);
     return nullptr;
 }
 
@@ -2416,6 +2889,15 @@ PFN_vkVoidFunction DeviceHook(const char *name_) {
     HOOK(ReleaseSwapchainImagesEXT);
     HOOK(ReleaseSwapchainImagesKHR);
     HOOK(SetHdrMetadataEXT);
+    HOOK(AllocateMemory);
+    HOOK(GetMemoryFdKHR);
+    HOOK(GetMemoryFdPropertiesKHR);
+    HOOK(CreateSemaphore);
+    HOOK(ImportSemaphoreFdKHR);
+    HOOK(GetSemaphoreFdKHR);
+    HOOK(CreateFence);
+    HOOK(ImportFenceFdKHR);
+    HOOK(GetFenceFdKHR);
     return nullptr;
 }
 
@@ -2438,6 +2920,12 @@ bool Optional(const char *n, const DeviceData *d = nullptr, bool *has = nullptr)
     S2Q_OPTIONAL(ReleaseSwapchainImagesEXT)
     S2Q_OPTIONAL(ReleaseSwapchainImagesKHR)
     S2Q_OPTIONAL(SetHdrMetadataEXT)
+    S2Q_OPTIONAL(GetMemoryFdKHR)
+    S2Q_OPTIONAL(GetMemoryFdPropertiesKHR)
+    S2Q_OPTIONAL(ImportSemaphoreFdKHR)
+    S2Q_OPTIONAL(GetSemaphoreFdKHR)
+    S2Q_OPTIONAL(ImportFenceFdKHR)
+    S2Q_OPTIONAL(GetFenceFdKHR)
 #undef S2Q_OPTIONAL
     return false;
 }

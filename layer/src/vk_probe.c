@@ -65,6 +65,13 @@ static struct {
     PFN_vkWaitForFences WaitForFences;
     PFN_vkGetMemoryFdKHR GetMemoryFdKHR;
     PFN_vkGetMemoryFdPropertiesKHR GetMemoryFdPropertiesKHR;
+    PFN_vkGetPhysicalDeviceExternalSemaphoreProperties GetPhysicalDeviceExternalSemaphoreProperties;
+    PFN_vkGetPhysicalDeviceExternalFenceProperties GetPhysicalDeviceExternalFenceProperties;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
+    PFN_vkCreateSemaphore CreateSemaphore;
+    PFN_vkDestroySemaphore DestroySemaphore;
+    PFN_vkGetSemaphoreFdKHR GetSemaphoreFdKHR;
+    PFN_vkImportSemaphoreFdKHR ImportSemaphoreFdKHR;
 } vk;
 
 static VkInstance g_instance;
@@ -381,6 +388,165 @@ out:
     return ok;
 }
 
+// "yes" or "no" for a feature query's export and import bits.
+static const char *can(uint32_t features, uint32_t exportable, uint32_t importable) {
+    return (features & exportable) && (features & importable) ? "yes"
+           : (features & exportable)                          ? "export only"
+           : (features & importable)                          ? "import only"
+                                                              : "no";
+}
+
+// What else can go to another process: semaphores and fences, which say when
+// a picture is done, and images. Then a semaphore signalled by one submit,
+// exported as a sync fd, imported into another semaphore and waited on by a
+// second submit, which is how a sync fd goes from a client to the
+// compositor. `sync` gets the short answer for the summary ("sync fd
+// only"), `detail` how the round trip went. Returns 1 when it worked.
+static int sync_sharing(VkPhysicalDevice gpu, uint32_t family, int fd_semaphores, char *sync, size_t sync_n,
+                        char *detail, size_t n) {
+    char rb[64];
+    VkResult r;
+    VkExternalSemaphoreProperties sp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    VkPhysicalDeviceExternalSemaphoreInfo si = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+    const uint32_t se = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT, sim = VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+    si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    vk.GetPhysicalDeviceExternalSemaphoreProperties(gpu, &si, &sp);
+    const uint32_t binary_opaque = sp.externalSemaphoreFeatures;
+    si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    vk.GetPhysicalDeviceExternalSemaphoreProperties(gpu, &si, &sp);
+    const uint32_t binary_sync = sp.externalSemaphoreFeatures;
+    VkPhysicalDeviceProperties p;
+    vk.GetPhysicalDeviceProperties(gpu, &p);
+    uint32_t timeline_opaque = 0;
+    if (p.apiVersion >= VK_API_VERSION_1_2) {
+        const VkSemaphoreTypeCreateInfo timeline = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                                    .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+        si.pNext = &timeline;
+        si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        vk.GetPhysicalDeviceExternalSemaphoreProperties(gpu, &si, &sp);
+        timeline_opaque = sp.externalSemaphoreFeatures;
+        si.pNext = NULL;
+    }
+    printf("semaphores to share: binary as opaque fd: %s; binary as sync fd: %s; timeline as opaque fd: %s\n",
+           can(binary_opaque, se, sim), can(binary_sync, se, sim),
+           p.apiVersion >= VK_API_VERSION_1_2 ? can(timeline_opaque, se, sim) : "not asked (Vulkan 1.1)");
+    VkExternalFenceProperties fp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+    VkPhysicalDeviceExternalFenceInfo fi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+                                            .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT};
+    vk.GetPhysicalDeviceExternalFenceProperties(gpu, &fi, &fp);
+    const uint32_t fence_opaque = fp.externalFenceFeatures;
+    fi.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+    vk.GetPhysicalDeviceExternalFenceProperties(gpu, &fi, &fp);
+    const uint32_t fe = VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT, fim = VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+    printf("fences to share: as opaque fd: %s; as sync fd: %s\n", can(fence_opaque, fe, fim),
+           can(fp.externalFenceFeatures, fe, fim));
+    // An eye texture, as a client hands it over.
+    static const VkExternalMemoryHandleTypeFlagBits image_types[] = {VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                                                                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    char images[2][32];
+    for (int i = 0; i < 2; i++) {
+        const VkPhysicalDeviceExternalImageFormatInfo ext = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, .handleType = image_types[i]};
+        const VkPhysicalDeviceImageFormatInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &ext,
+            .format = VK_FORMAT_R8G8B8A8_SRGB,
+            .type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+        VkExternalImageFormatProperties ep = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+        VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ep};
+        r = vk.GetPhysicalDeviceImageFormatProperties2(gpu, &info, &props);
+        const uint32_t f = ep.externalMemoryProperties.externalMemoryFeatures;
+        snprintf(images[i], sizeof(images[i]), "%s%s",
+                 r == VK_SUCCESS ? can(f, VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT, VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+                                 : "no",
+                 r == VK_SUCCESS && (f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) ? " (dedicated only)" : "");
+    }
+    printf("eye textures to share (R8G8B8A8_SRGB, optimal tiling): as opaque fd: %s; as dma-buf: %s\n", images[0],
+           images[1]);
+
+    const int opaque = (binary_opaque & se) && (binary_opaque & sim);
+    const int sync_fd = (binary_sync & se) && (binary_sync & sim);
+    snprintf(sync, sync_n, "%s", opaque && sync_fd ? "opaque fd and sync fd"
+                                 : sync_fd         ? "sync fd only"
+                                 : opaque          ? "opaque fd only"
+                                                   : "none");
+    if (!sync_fd || !fd_semaphores || !vk.GetSemaphoreFdKHR || !vk.ImportSemaphoreFdKHR) {
+        snprintf(detail, n, "not tried: the driver can't share semaphores as sync fds");
+        return 0;
+    }
+    int ok = 0, fd = -1;
+    VkSemaphore signalled = VK_NULL_HANDLE, imported = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    const VkExportSemaphoreCreateInfo export_info = {.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                                                     .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+    const VkSemaphoreCreateInfo exportable = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &export_info};
+    const VkSemaphoreCreateInfo plain = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    const VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if ((r = vk.CreateSemaphore(g_device, &exportable, NULL, &signalled)) != VK_SUCCESS ||
+        (r = vk.CreateSemaphore(g_device, &plain, NULL, &imported)) != VK_SUCCESS ||
+        (r = vk.CreateFence(g_device, &fci, NULL, &fence)) != VK_SUCCESS) {
+        snprintf(detail, n, "creating the semaphores: %s", RESULT(r, rb));
+        goto out;
+    }
+    VkQueue queue;
+    vk.GetDeviceQueue(g_device, family, 0, &queue);
+    const VkSubmitInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = 1, .pSignalSemaphores = &signalled};
+    if ((r = vk.QueueSubmit(queue, 1, &signal, VK_NULL_HANDLE)) != VK_SUCCESS) {
+        snprintf(detail, n, "the submit that signals it: %s", RESULT(r, rb));
+        goto out;
+    }
+    const VkSemaphoreGetFdInfoKHR get = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+                                         .semaphore = signalled,
+                                         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+    if ((r = vk.GetSemaphoreFdKHR(g_device, &get, &fd)) != VK_SUCCESS) {
+        fd = -1;
+        snprintf(detail, n, "vkGetSemaphoreFdKHR: %s", RESULT(r, rb));
+        goto out;
+    }
+    // -1 is a sync fd that has signalled already; the import takes the fd.
+    const int was_signalled = fd < 0;
+    const VkImportSemaphoreFdInfoKHR import_info = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+                                                    .semaphore = imported,
+                                                    .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                                                    .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                                                    .fd = fd};
+    if ((r = vk.ImportSemaphoreFdKHR(g_device, &import_info)) != VK_SUCCESS) {
+        snprintf(detail, n, "exported a sync fd, but vkImportSemaphoreFdKHR: %s", RESULT(r, rb));
+        goto out;
+    }
+    fd = -1;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                               .waitSemaphoreCount = 1,
+                               .pWaitSemaphores = &imported,
+                               .pWaitDstStageMask = &stage};
+    if ((r = vk.QueueSubmit(queue, 1, &wait, fence)) != VK_SUCCESS) {
+        snprintf(detail, n, "the submit that waits on it: %s", RESULT(r, rb));
+        goto out;
+    }
+    r = vk.WaitForFences(g_device, 1, &fence, VK_TRUE, WAIT_NS);
+    if (r == VK_TIMEOUT) {
+        snprintf(detail, n, "the submit waiting on the imported sync fd didn't finish in %llu s", WAIT_NS / 1000000000ull);
+        return 0;  // the device can't be destroyed with work on it
+    }
+    if (r != VK_SUCCESS) {
+        snprintf(detail, n, "vkWaitForFences: %s", RESULT(r, rb));
+        goto out;
+    }
+    snprintf(detail, n, "signalled by one submit, exported%s, imported and waited on by another",
+             was_signalled ? " (already signalled)" : "");
+    ok = 1;
+out:
+    if (fd >= 0) close(fd);
+    if (fence) vk.DestroyFence(g_device, fence, NULL);
+    if (imported) vk.DestroySemaphore(g_device, imported, NULL);
+    if (signalled) vk.DestroySemaphore(g_device, signalled, NULL);
+    return ok;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     char rb[64];
@@ -427,6 +593,9 @@ int main(void) {
     LOAD_I(GetPhysicalDeviceQueueFamilyProperties);
     LOAD_I(GetPhysicalDeviceMemoryProperties);
     LOAD_I(GetPhysicalDeviceExternalBufferProperties);
+    LOAD_I(GetPhysicalDeviceExternalSemaphoreProperties);
+    LOAD_I(GetPhysicalDeviceExternalFenceProperties);
+    LOAD_I(GetPhysicalDeviceImageFormatProperties2);
     LOAD_I(EnumerateDeviceExtensionProperties);
     LOAD_I(CreateDevice);
     LOAD_I(GetDeviceProcAddr);
@@ -488,10 +657,12 @@ int main(void) {
         }
     const int fd_memory = has_extension(exts, next, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     const int dma_buf = fd_memory && has_extension(exts, next, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
-    const char *enable[2];
+    const int fd_semaphores = has_extension(exts, next, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    const char *enable[3];
     uint32_t enabled = 0;
     if (fd_memory) enable[enabled++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
     if (dma_buf) enable[enabled++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+    if (fd_semaphores) enable[enabled++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
     const float priority = 1.0f;
     const VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                         .queueFamilyIndex = family,
@@ -532,6 +703,12 @@ int main(void) {
     LOAD_D(WaitForFences);
     if (fd_memory) LOAD_D(GetMemoryFdKHR);
     if (dma_buf) LOAD_D(GetMemoryFdPropertiesKHR);
+    LOAD_D(CreateSemaphore);
+    LOAD_D(DestroySemaphore);
+    if (fd_semaphores) {
+        LOAD_D(GetSemaphoreFdKHR);
+        LOAD_D(ImportSemaphoreFdKHR);
+    }
 
     char work[256], shared[256];
     double ms = 0;
@@ -564,6 +741,10 @@ int main(void) {
     char summary_work[300];
     if (worked) snprintf(summary_work, sizeof(summary_work), "GPU work ok (%.2f ms)", ms);
     else snprintf(summary_work, sizeof(summary_work), "GPU work failed: %s", work);
+    char sync[160], sync_detail[256];
+    const int sync_ok = sync_sharing(gpu, family, fd_semaphores, sync, sizeof(sync), sync_detail, sizeof(sync_detail));
+    printf("semaphore through a sync fd: %s%s\n", sync_ok ? "ok, " : "", sync_detail);
+
     char summary_shared[600];
     if (shares && as_dma_buf[0] && strcmp(how, "dma-buf"))
         snprintf(summary_shared, sizeof(summary_shared), "ok (opaque fd; not as a dma-buf: %s)", as_dma_buf);
@@ -573,8 +754,15 @@ int main(void) {
         snprintf(summary_shared, sizeof(summary_shared), "failed: %s; as an opaque fd: %s", as_dma_buf, shared);
     else
         snprintf(summary_shared, sizeof(summary_shared), "failed: %s", shared);
-    printf("vulkan: %s: device ok, %s, shared memory %s%s%s\n", what, summary_work, summary_shared,
-           lacks[0] ? "; lacks " : "", lacks);
+    char summary_sync[700];
+    if (sync_ok)
+        snprintf(summary_sync, sizeof(summary_sync), "%s (passing one works)", sync);
+    else if (strncmp(sync_detail, "not tried", 9))
+        snprintf(summary_sync, sizeof(summary_sync), "%s (passing one failed: %s)", sync, sync_detail);
+    else
+        snprintf(summary_sync, sizeof(summary_sync), "%s", sync);
+    printf("vulkan: %s: device ok, %s, shared memory %s, shared semaphores: %s%s%s\n", what, summary_work,
+           summary_shared, summary_sync, lacks[0] ? "; lacks " : "", lacks);
     vk.DestroyDevice(g_device, NULL);
     vk.DestroyInstance(g_instance, NULL);
     free(exts);

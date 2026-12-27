@@ -37,6 +37,8 @@ for ext in root.find("extensions").findall("extension"):
 header_version = None
 for t in root.find("types").findall("type"):
     name = t.find("name")
+    if "vulkan" not in t.get("api", "vulkan").split(","):
+        continue  # Vulkan SC's own
     if t.get("category") == "define" and name is not None and name.text == "VK_HEADER_VERSION":
         header_version = "".join(t.itertext()).split()[-1]
 

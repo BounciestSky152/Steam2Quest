@@ -188,6 +188,14 @@ How it's done:
   capture layer as every program but vrcompositor sees it, and the crash
   reporter, so a crash in the driver says where. Its summary goes to the
   session log, and the panel's GPU step shows whether the work ran.
+- Turnip on KGSL passes semaphores and fences to other processes only as
+  sync files: it has no DRM sync objects behind them, so no opaque fds, and
+  its timeline semaphores are emulated in the process and can't be passed at
+  all. Memory is passed as dma-bufs from the dma-buf heap. `s2q-vk-probe`
+  checks each way and passes a semaphore as a sync file. The capture layer
+  logs each way vrcompositor asks about, creates, imports and exports
+  (`sharing:` lines in `capture.log`), so a failed import of a client's
+  semaphore or picture has a name.
 - `s2q-image` reports whether the image's own Turnip was built with KGSL and
   whether its Mesa has Zink (`gpu` in the bundle manifest).
 - Adreno 740 (Quest 3) vs 750 (Frame): Turnip supports both. Pipeline caches

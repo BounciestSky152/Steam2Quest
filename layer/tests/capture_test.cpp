@@ -9,6 +9,8 @@
 //                  back released images and keeps HDR metadata from the driver.
 //   window mode  - a swapchain the size of the headset on an ordinary surface
 //                  (VK_EXT_headless_surface) is captured; other sizes are not.
+//   sharing      - what is asked about, created, imported and exported to
+//                  share with other processes is logged, once per kind.
 //   inactive     - in a process the layer isn't meant for, it stays out of
 //                  the way.
 //
@@ -815,6 +817,174 @@ void TestStandIn() {
     vkDestroyInstance(instance, nullptr);
 }
 
+// ------------------------------------------------ sharing between processes
+
+// What the driver answered, as the layer words it.
+std::string Answer(bool exportable, bool importable, bool dedicated_only = false) {
+    std::string out = exportable && importable ? "yes, exportable and importable"
+                      : exportable             ? "exportable only"
+                      : importable             ? "importable only"
+                                               : "no";
+    if ((exportable || importable) && dedicated_only) out += " (dedicated allocations only)";
+    return out;
+}
+
+size_t Count(const std::string &text, const std::string &line) {
+    size_t n = 0;
+    for (size_t at = text.find(line); at != std::string::npos; at = text.find(line, at + 1)) n++;
+    return n;
+}
+
+// The layer logs what is asked about, created, imported and exported to share
+// with other processes, once per kind: here the driver's answers through it.
+void TestSharing() {
+    printf("== sharing between processes\n");
+    VkInstance instance = MakeInstance({});
+    VkPhysicalDevice pd = FirstDevice(instance);
+    std::vector<std::string> want;
+    const std::string me = "sharing: capture_test ";
+
+    auto semaphores = Proc<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+        instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
+    VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    struct {
+        const char *kind;
+        VkExternalSemaphoreHandleTypeFlagBits type;
+        const char *type_name;
+        const void *next;
+    } sems[] = {{"binary", VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT, "opaque fd", nullptr},
+                {"binary", VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, "sync fd", nullptr},
+                {"timeline", VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT, "opaque fd", &timeline}};
+    for (auto &s : sems) {
+        VkPhysicalDeviceExternalSemaphoreInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, s.next};
+        info.handleType = s.type;
+        VkExternalSemaphoreProperties props{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+        semaphores(pd, &info, &props);
+        semaphores(pd, &info, &props);  // logged once
+        const auto f = props.externalSemaphoreFeatures;
+        want.push_back(me + "asks whether " + s.kind + " semaphores can be shared as " + s.type_name + ": " +
+                       Answer(f & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT,
+                              f & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) +
+                       "\n");
+    }
+    auto fences = Proc<PFN_vkGetPhysicalDeviceExternalFenceProperties>(instance, "vkGetPhysicalDeviceExternalFenceProperties");
+    VkPhysicalDeviceExternalFenceInfo fi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO};
+    fi.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+    VkExternalFenceProperties fp{VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+    fences(pd, &fi, &fp);
+    want.push_back(me + "asks whether fences can be shared as sync fd: " +
+                   Answer(fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT,
+                          fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT) +
+                   "\n");
+    auto buffers = Proc<PFN_vkGetPhysicalDeviceExternalBufferProperties>(instance, "vkGetPhysicalDeviceExternalBufferProperties");
+    VkPhysicalDeviceExternalBufferInfo bi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkExternalBufferProperties bp{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    buffers(pd, &bi, &bp);
+    const auto bf = bp.externalMemoryProperties.externalMemoryFeatures;
+    want.push_back(me + "asks whether buffers can be shared as dma-buf: " +
+                   Answer(bf & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT, bf & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                          bf & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) +
+                   "\n");
+    // An image to share, as a client's eye texture; and one not to share,
+    // which isn't logged.
+    VkPhysicalDeviceExternalImageFormatInfo ext_info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
+    ext_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkPhysicalDeviceImageFormatInfo2 ii{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &ext_info};
+    ii.format = VK_FORMAT_R8G8B8A8_SRGB;
+    ii.type = VK_IMAGE_TYPE_2D;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkExternalImageFormatProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 ip{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &ep};
+    auto images = Proc<PFN_vkGetPhysicalDeviceImageFormatProperties2>(instance, "vkGetPhysicalDeviceImageFormatProperties2");
+    VkResult ir = images(pd, &ii, &ip);
+    const auto imf = ep.externalMemoryProperties.externalMemoryFeatures;
+    want.push_back(me + "asks whether R8G8B8A8_SRGB optimal-tiling images can be shared as opaque fd: " +
+                   (ir != VK_SUCCESS ? std::string("no (") + (ir == VK_ERROR_FORMAT_NOT_SUPPORTED ? "VK_ERROR_FORMAT_NOT_SUPPORTED" : "VK_ERROR") + ")"
+                                     : Answer(imf & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT,
+                                              imf & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                                              imf & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)) +
+                   "\n");
+    ii.pNext = nullptr;
+    ii.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ip.pNext = nullptr;
+    images(pd, &ii, &ip);
+
+    // Memory exported as an opaque fd and imported again; a semaphore and a
+    // fence to share, which a driver may refuse.
+    uint32_t n = 0;
+    VK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK(vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, exts.data()));
+    bool fd_memory = false;
+    for (auto &e : exts) fd_memory |= !strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    Gpu gpu;
+    gpu.Init(pd, fd_memory ? std::vector<const char *>{VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME}
+                           : std::vector<const char *>{});
+    if (fd_memory) {
+        auto getFd = DProc<PFN_vkGetMemoryFdKHR>(gpu.device, "vkGetMemoryFdKHR");
+        VkPhysicalDeviceMemoryProperties mem;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mem);
+        VkExportMemoryAllocateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+        export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &export_info};
+        ai.allocationSize = 2 << 20;
+        ai.memoryTypeIndex = 0;
+        VkDeviceMemory exported = VK_NULL_HANDLE, imported = VK_NULL_HANDLE;
+        VK(vkAllocateMemory(gpu.device, &ai, nullptr, &exported));
+        VK(vkAllocateMemory(gpu.device, &ai, nullptr, &imported));  // logged once
+        vkFreeMemory(gpu.device, imported, nullptr);
+        imported = VK_NULL_HANDLE;
+        want.push_back(me + "allocates memory to share as opaque fd (2.0 MiB): ok\n");
+        VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+        get.memory = exported;
+        get.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        int fd = -1;
+        VK(getFd(gpu.device, &get, &fd));
+        want.push_back(me + "exports memory as opaque fd: ok\n");
+        VkImportMemoryFdInfoKHR import_info{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+        import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        import_info.fd = fd;
+        ai.pNext = &import_info;
+        VK(vkAllocateMemory(gpu.device, &ai, nullptr, &imported));
+        want.push_back(me + "imports memory as opaque fd (2.0 MiB): ok\n");
+        vkFreeMemory(gpu.device, imported, nullptr);
+        vkFreeMemory(gpu.device, exported, nullptr);
+    } else {
+        printf("the driver has no %s: memory isn't exported\n", VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    }
+    VkExportSemaphoreCreateInfo es{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, &timeline};
+    es.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &es};
+    VkSemaphore sem = VK_NULL_HANDLE;
+    VkResult sr = vkCreateSemaphore(gpu.device, &sci, nullptr, &sem);
+    printf("a timeline semaphore to share as an opaque fd: %d\n", int(sr));
+    want.push_back(me + "creates a timeline semaphore to share as opaque fd: " +
+                   (sr == VK_SUCCESS ? std::string("ok") : "failed: ") +
+                   (sr == VK_SUCCESS                         ? ""
+                    : sr == VK_ERROR_INVALID_EXTERNAL_HANDLE ? "VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)"
+                                                             : "") +
+                   (sr == VK_SUCCESS || sr == VK_ERROR_INVALID_EXTERNAL_HANDLE ? "\n" : ""));
+    if (sr == VK_SUCCESS) vkDestroySemaphore(gpu.device, sem, nullptr);
+    // A semaphore and fence not to share aren't logged.
+    VkSemaphoreCreateInfo plain{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VK(vkCreateSemaphore(gpu.device, &plain, nullptr, &sem));
+    vkDestroySemaphore(gpu.device, sem, nullptr);
+    gpu.Destroy();
+    vkDestroyInstance(instance, nullptr);
+
+    const std::string log = ReadFile(g_log);
+    for (auto &line : want) {
+        const size_t times = Count(log, line);
+        if (times != 1) fprintf(stderr, "logged %zu times, not once: %s", times, line.c_str());
+        CHECK(times == 1);
+    }
+    CHECK(log.find("B8G8R8A8_UNORM optimal-tiling images") == std::string::npos);
+}
+
 // ---------------------------------------------------------------- inactive
 
 void TestInactive() {
@@ -870,6 +1040,7 @@ int main() {
     TestPresents();
     TestWindowMode();
     TestStandIn();
+    TestSharing();
     TestInactive();
 
     g_server.Stop();
