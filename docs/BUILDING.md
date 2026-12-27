@@ -270,6 +270,7 @@ time. A green dot is done, a red one failed, an open one not reached yet:
 | Step | Done when |
 |---|---|
 | Bridge | The guest reached the immersive view and read live tracking from it (`probe: tracking ok`). |
+| GPU | The GPU driver made a device and ran a piece of work on the GPU (`s2q-vk-probe`). |
 | SteamVR | `vrcmd` attached to a running `vrserver`. |
 | Our driver | `vrserver` loaded `driver_steam2quest.so`. |
 | Compositor | `vrserver` started `vrcompositor`. It turns red if it stops. |
@@ -280,13 +281,18 @@ With the test picture, the steps are Bridge, Test picture and Frames. The
 first red step is where to look in the log. The session also writes them to
 `logs/progress.txt`, and the report includes it.
 
-Each session starts with two lines about the guest's surroundings:
+Each session starts with lines about the guest's surroundings and its GPU:
 
 | Line | What it means |
 |---|---|
 | `PRoot: System V IPC emulated; /proc stand-ins: /proc/stat /proc/vmstat … (Android keeps them from apps)` | Android's kernel has no System V IPC, which X servers and their clients use for shared memory (MIT-SHM), so PRoot emulates it. Desktop programs read `/proc/stat` and a few other files that Android keeps from apps, so the app writes stand-ins for the ones it can't read (CPU count, boot time, kernel version) and PRoot shows them in their place. |
 | `guest environment: N of M work; not: io_uring (ENOSYS), sched-fifo (EPERM), … (env-check.txt has each)` | `s2q-env-check` tried the system calls, devices and files that SteamVR, Steam and its browser use. The ones listed don't work in the guest: Android's seccomp filter refuses some (`ENOSYS`), SELinux others (`EACCES`), and an app may not take realtime priority (`EPERM`). Programs get by without most of them; one in a crash's or an error's neighbourhood is a lead. `logs/env-check.txt`, in the report too, has one line per check. |
 | `GPU: windows get their frames through Mesa's software path (MESA_VK_WSI_DEBUG=sw)` | Turnip draws windows as usual, then copies each frame to the window server (Xwayland or gamescope) through the CPU. The normal path hands it the GPU's buffer through DRI3 or a dma-buf protocol, which need a DRM render node. Horizon OS has none: the GPU is reached through KGSL. So the software path is the only one here, and costs a copy per frame. SteamVR's compositor doesn't draw to a window, so it isn't affected. |
+| `GPU: Turnip Adreno (TM) 740 (turnip Mesa driver Mesa 25.2.8), Vulkan 1.4.318: device ok, GPU work ok (0.31 ms), shared memory ok (dma-buf); lacks VK_EXT_physical_device_drm (vk-probe.txt has each)` | Before SteamVR starts, `s2q-vk-probe` asks the GPU driver for what SteamVR will: a device, a piece of GPU work (it fills a buffer and reads it back), and memory exported as a file descriptor and imported again, the way another process's textures reach the compositor. The extensions it lacks are of those SteamVR, gamescope and Steam use. `VK_EXT_physical_device_drm` is always among them on KGSL: there is no DRM device to name. `logs/vk-probe.txt`, in the report too, has each step. |
+| `GPU: … device ok, GPU work failed: the GPU didn't finish a 1 MiB fill in 5 s` | The GPU took the work and never finished it. SteamVR's compositor would hang the same way. |
+| `GPU: …: no device (VK_ERROR_INITIALIZATION_FAILED (-3))` or `GPU: no GPU (…)` | The driver found the GPU but couldn't open it, or found none. `vk-probe.txt` has the rest; `TU_DEBUG=startup,noconform` in `session.conf` makes Turnip say why in it. |
+| `GPU: the check didn't finish in 30 s; the last it said: …` | The driver hung before or during the work. The last line says how far it got. |
+| `GPU: no Vulkan loader (libvulkan.so.1) in the guest` | The image has no Vulkan loader, so SteamVR has no GPU either. |
 | `the GPU driver can't share memory between processes here (dma-heap: EACCES): …` | Turnip on KGSL takes every texture that another process may use from `/dev/dma_heap/system` (or `/dev/ion`), and the app may not use either. SteamVR's compositor draws its own picture without them, but games and gamescope's overlay hand it their textures that way. |
 
 After SteamVR starts, the session reads `/proc` to say what SteamVR's
@@ -376,6 +382,8 @@ S2Q_PROBE_DELAY=20               # at most this many seconds before reading what
 S2Q_TEST_PICTURE=1               # a test picture on the headset in place of SteamVR and Steam (see below)
 S2Q_TEST_PICTURE_SECONDS=60      # show it this long (default: until the session stops)
 S2Q_ENV_CHECK=0                  # don't check what works in the guest at the start
+S2Q_VK_PROBE=0                   # don't check the GPU driver before SteamVR starts
+S2Q_VK_PROBE_SECONDS=30          # how long the GPU check may take
 S2Q_PROOT_SYSVIPC=0              # PRoot doesn't emulate System V IPC (see Reading the session log)
 S2Q_PROOT_PROC=0                 # no stand-ins for the /proc files Android hides
 MESA_VK_WSI_DEBUG=               # present windows through DRI3 and dma-bufs (default on KGSL: sw, see below)

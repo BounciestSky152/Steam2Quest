@@ -181,6 +181,13 @@ How it's done:
   memory for Wayland, PutImage for X11. That covers Vulkan and Zink windows,
   for example Steam's own. SteamVR's compositor draws to the stand-in display
   and gamescope to SteamVR's overlays, so neither goes through a window.
+- Before SteamVR starts, `s2q-vk-probe` checks the driver: a device, a fill
+  of a buffer on the GPU read back by the CPU, and memory exported as a
+  dma-buf (or an opaque fd) and imported again, the way textures go from one
+  process to another. It loads the guest's own `libvulkan.so.1`, with the
+  capture layer as every program but vrcompositor sees it, and the crash
+  reporter, so a crash in the driver says where. Its summary goes to the
+  session log, and the panel's GPU step shows whether the work ran.
 - `s2q-image` reports whether the image's own Turnip was built with KGSL and
   whether its Mesa has Zink (`gpu` in the bundle manifest).
 - Adreno 740 (Quest 3) vs 750 (Frame): Turnip supports both. Pipeline caches

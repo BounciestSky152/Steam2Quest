@@ -24,8 +24,8 @@ import kotlin.test.fail
  *   S2Q_TEST_ROOTFS  a rootfs from make-test-rootfs.sh --compositor s2q-drm-probe
  *   S2Q_TEST_TOOLS   directory with static `s2q-bridge-sim` and `s2q-bridge-probe`
  *   S2Q_TEST_LAYER   the layer build's output directory, with `libs2q_drm.so`,
- *                    `libs2q_crash.so`, `bin/s2q-drm-probe`, `bin/s2q-crash-test`
- *                    and `bin/s2q-env-check` for the host
+ *                    `libs2q_crash.so`, `bin/s2q-drm-probe`, `bin/s2q-crash-test`,
+ *                    `bin/s2q-env-check` and `bin/s2q-vk-probe` for the host
  * Skipped otherwise.
  */
 class ProotIntegrationTest {
@@ -105,6 +105,9 @@ class ProotIntegrationTest {
         // The session's own run of it, at its start.
         assertTrue(Regex("""guest environment: \d+ of \d+ work.* \(env-check\.txt has each\)""").containsMatchIn(log), log)
         assertTrue(Files.readString(layout.logs.resolve("env-check.txt")).contains(Regex("""(?m)^sysv-shm +ok """)))
+        // The session's GPU check. The test rootfs has no Vulkan loader.
+        assertTrue("GPU: no Vulkan loader (libvulkan.so.1) in the guest (vk-probe.txt has each)" in log, log)
+        assertTrue(Files.readString(layout.logs.resolve("vk-probe.txt")).startsWith("loader: libvulkan.so.1: "))
         check("done", "yes")
         assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
         // The session script's own bridge check, before the session command.
@@ -149,7 +152,7 @@ class ProotIntegrationTest {
         // vrcompositor no capture layer.
         val progressText = Files.readString(layout.logs.resolve(SessionProgress.FILE_NAME))
         println("===== progress.txt\n$progressText")
-        for (line in listOf("bridge ok", "steamvr ok", "driver failed", "compositor ok", "layer failed")) {
+        for (line in listOf("bridge ok", "gpu failed", "steamvr ok", "driver failed", "compositor ok", "layer failed")) {
             assertTrue(line in progressText.lines(), "no \"$line\" in progress.txt:\n$progressText")
         }
         val steps = SessionProgress.read(layout.logs.resolve(SessionProgress.FILE_NAME), SessionProgress.State.WAITING)
@@ -205,7 +208,8 @@ class ProotIntegrationTest {
         layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
         // The stand-in display and the crash reporter, built for the host.
         Files.createDirectories(layout.overlay.resolve("layer/bin"))
-        for (f in listOf("libs2q_drm.so", "libs2q_crash.so", "bin/s2q-drm-probe", "bin/s2q-crash-test", "bin/s2q-env-check")) {
+        for (f in listOf("libs2q_drm.so", "libs2q_crash.so", "bin/s2q-drm-probe", "bin/s2q-crash-test", "bin/s2q-env-check",
+                "bin/s2q-vk-probe")) {
             Files.copy(Paths.get(layerDir!!, f), layout.overlay.resolve("layer/$f"))
             if (f.startsWith("bin/")) layout.overlay.resolve("layer/$f").toFile().setExecutable(true)
         }

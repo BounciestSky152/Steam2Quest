@@ -39,6 +39,7 @@
     <string name="panel_error">The session could not start: %1$s</string>
     <!-- The panel's progress line: how far the session got. -->
     <string name="step_bridge">Bridge</string>
+    <string name="step_gpu">GPU</string>
     <string name="step_steamvr">SteamVR</string>
     <string name="step_driver">Our driver</string>
     <string name="step_compositor">Compositor</string>

@@ -18,6 +18,7 @@
 #   S2Q_ENV_CHECK=0             (don't check what works in the guest at the start)
 #   S2Q_CAPTURE_DUMP=1          (vrcompositor's frame as a picture in logs/frames, every 10 s)
 #   S2Q_CRASH=0                 (no crash reporter in SteamVR's processes)
+#   S2Q_VK_PROBE=0              (don't check the GPU driver before SteamVR starts)
 #   MESA_VK_WSI_DEBUG=          (windows through DRI3 and dma-bufs; on KGSL the default is sw)
 #   VK_LOADER_DEBUG=            (no Vulkan loader errors from SteamVR in the session log)
 #
@@ -290,6 +291,41 @@ else
     : > "$S2Q_CRASH_LOG"
     CRASH_PRELOAD="$crash_lib"
     log "crash reporter: on in SteamVR's processes (log: $S2Q_CRASH_LOG)"
+fi
+# What the GPU driver can do, before SteamVR asks (layer/src/vk_probe.c): a
+# device, a piece of GPU work, and memory another process can use, the way a
+# game's or the overlay's pictures reach the compositor. It sees Vulkan as
+# every program but vrcompositor does, capture layer included, with the crash
+# reporter. All of it in vk-probe.txt; the summary here.
+vk_probe="$S2Q/layer/bin/s2q-vk-probe"
+if [ "${S2Q_VK_PROBE:-1}" = 0 ]; then
+    log "GPU check: off (S2Q_VK_PROBE=0)"
+    progress gpu skipped
+elif [ -x "$vk_probe" ]; then
+    vk_out=/var/log/steam2quest/vk-probe.txt
+    vk_wait=""
+    command -v timeout >/dev/null && vk_wait="timeout ${S2Q_VK_PROBE_SECONDS:-30}"
+    # shellcheck disable=SC2086
+    $vk_wait env LD_PRELOAD="$CRASH_PRELOAD" "$vk_probe" > "$vk_out" 2>&1
+    vk_rc=$?
+    vk_said=$(sed -n 's/^vulkan: //p' "$vk_out" 2>/dev/null | tail -n1)
+    vk_last=$(grep -v '^$' "$vk_out" 2>/dev/null | tail -n1 | cut -c1-200)
+    case $vk_rc in
+        0) progress gpu ok
+           log "GPU: $vk_said (vk-probe.txt has each)" ;;
+        1|2) progress gpu failed
+           log "GPU: $vk_said (vk-probe.txt has each)" ;;
+        124|143) progress gpu failed
+           log "GPU: the check didn't finish in ${S2Q_VK_PROBE_SECONDS:-30} s; the last it said: ${vk_last:-nothing} (vk-probe.txt has each)" ;;
+        12[5-7]) progress gpu failed
+           log "GPU: s2q-vk-probe did not run (status $vk_rc): $vk_last" ;;
+        *) progress gpu failed
+           if [ "$vk_rc" -gt 128 ]; then
+               log "GPU: s2q-vk-probe ended on signal $((vk_rc - 128)); the last it said: ${vk_last:-nothing}${CRASH_PRELOAD:+ (crash.log has where)}"
+           else
+               log "GPU: s2q-vk-probe ended with status $vk_rc; the last it said: ${vk_last:-nothing}"
+           fi ;;
+    esac
 fi
 # If SteamVR starts vrcompositor without its own environment, LD_PRELOAD does
 # not reach it. S2Q_DRM_PRELOAD=global also lists the libraries in the guest's

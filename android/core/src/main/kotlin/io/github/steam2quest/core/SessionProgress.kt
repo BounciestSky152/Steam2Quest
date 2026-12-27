@@ -19,7 +19,7 @@ object SessionProgress {
     const val FILE_NAME = "progress.txt"
 
     /** A SteamVR session's steps, in order. */
-    val STEAMVR = listOf("bridge", "steamvr", "driver", "compositor", "layer", "frames")
+    val STEAMVR = listOf("bridge", "gpu", "steamvr", "driver", "compositor", "layer", "frames")
 
     /** With the test picture in place of SteamVR (S2Q_TEST_PICTURE=1). */
     val PICTURE = listOf("bridge", "picture", "frames")

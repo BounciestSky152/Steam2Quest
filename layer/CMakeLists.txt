@@ -89,6 +89,15 @@ add_executable(s2q-drm-probe src/drm_probe.c)
 target_compile_options(s2q-drm-probe PRIVATE -Wall -Wextra)
 set_target_properties(s2q-drm-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)
 
+# What the guest's Vulkan driver can do (a device, GPU work, memory shared
+# between processes), which the session checks before SteamVR starts. It
+# loads the guest's libvulkan.so.1 itself, so it links only the C library.
+add_executable(s2q-vk-probe src/vk_probe.c)
+target_compile_options(s2q-vk-probe PRIVATE -Wall -Wextra)
+target_include_directories(s2q-vk-probe PRIVATE ${S2Q_VK_INCLUDE})
+target_link_libraries(s2q-vk-probe PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(s2q-vk-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)
+
 # What works in the guest (system calls, devices, files), which the session
 # checks at each start. Static: it runs whatever the guest's C library is.
 add_executable(s2q-env-check src/env_check.c)
@@ -151,6 +160,12 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
       ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:s2q_drm>;S2Q_DRM_PROCESS=s2q-drm-probe;S2Q_BRIDGE_SOCKET=${CMAKE_BINARY_DIR}/no-bridge.sock"
       PASS_REGULAR_EXPRESSION "/dev/dri/card0: 226:0, msm 1\\.12\\.0; DSI-1 connected, 3360x1760 at 90\\.00 Hz; vblank every [0-9.]+ ms")
   endif()
+
+  # The session's check of the GPU, on lavapipe.
+  add_test(NAME vk_probe COMMAND s2q-vk-probe)
+  set_tests_properties(vk_probe PROPERTIES TIMEOUT 60
+    ENVIRONMENT "VK_DRIVER_FILES=${S2Q_LAVAPIPE_ICD};VK_ICD_FILENAMES=${S2Q_LAVAPIPE_ICD};XDG_DATA_HOME=${S2Q_TEST_XDG}"
+    PASS_REGULAR_EXPRESSION "vulkan: llvmpipe.*: device ok, GPU work ok \\([0-9.]+ ms\\), shared memory ok")
 
   # What works on this machine, as the session asks in the guest.
   add_test(NAME env_check COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/env_check_test.sh $<TARGET_FILE:s2q-env-check>)

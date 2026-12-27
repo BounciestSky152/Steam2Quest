@@ -157,6 +157,7 @@ class ImmersiveActivity : NativeActivity() {
 
     private fun stepName(id: String): Int = when (id) {
         "bridge" -> R.string.step_bridge
+        "gpu" -> R.string.step_gpu
         "steamvr" -> R.string.step_steamvr
         "driver" -> R.string.step_driver
         "compositor" -> R.string.step_compositor
