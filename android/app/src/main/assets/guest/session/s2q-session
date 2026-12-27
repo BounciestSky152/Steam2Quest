@@ -19,6 +19,7 @@
 #   S2Q_CAPTURE_DUMP=1          (vrcompositor's frame as a picture in logs/frames, every 10 s)
 #   S2Q_CRASH=0                 (no crash reporter in SteamVR's processes)
 #   S2Q_VK_PROBE=0              (don't check the GPU driver before SteamVR starts)
+#   S2Q_FRAME_WAIT=60           (seconds for vrcompositor's first frame before saying where it waits)
 #   MESA_VK_WSI_DEBUG=          (windows through DRI3 and dma-bufs; on KGSL the default is sw)
 #   VK_LOADER_DEBUG=            (no Vulkan loader errors from SteamVR in the session log)
 #
@@ -629,6 +630,104 @@ find_pid() {
 pid_of() { find_pid "$1" && echo "$found_pid"; }
 running() { find_pid "$1"; }
 
+# Sets sc_name to the name of system call $1 on this machine (aarch64 or
+# x86_64), for the calls a waiting thread is usually in.
+ARCH=$(uname -m)
+syscall_name() {
+    case $ARCH:$1 in
+        aarch64:22 | x86_64:281) sc_name=epoll_pwait ;;
+        x86_64:232) sc_name=epoll_wait ;;
+        *:441) sc_name=epoll_pwait2 ;;
+        aarch64:29 | x86_64:16) sc_name=ioctl ;;
+        aarch64:63 | x86_64:0) sc_name=read ;;
+        aarch64:64 | x86_64:1) sc_name=write ;;
+        aarch64:72 | x86_64:270) sc_name=pselect6 ;;
+        x86_64:23) sc_name=select ;;
+        aarch64:73 | x86_64:271) sc_name=ppoll ;;
+        x86_64:7) sc_name=poll ;;
+        aarch64:98 | x86_64:202) sc_name=futex ;;
+        *:449) sc_name=futex_waitv ;;
+        aarch64:101 | x86_64:35) sc_name=nanosleep ;;
+        aarch64:115 | x86_64:230) sc_name=clock_nanosleep ;;
+        aarch64:124 | x86_64:24) sc_name=sched_yield ;;
+        aarch64:133 | x86_64:130) sc_name=rt_sigsuspend ;;
+        aarch64:137 | x86_64:128) sc_name=rt_sigtimedwait ;;
+        x86_64:34) sc_name=pause ;;
+        aarch64:202 | x86_64:43) sc_name=accept ;;
+        aarch64:242 | x86_64:288) sc_name=accept4 ;;
+        aarch64:203 | x86_64:42) sc_name=connect ;;
+        aarch64:207 | x86_64:45) sc_name=recvfrom ;;
+        aarch64:212 | x86_64:47) sc_name=recvmsg ;;
+        aarch64:260 | x86_64:61) sc_name=wait4 ;;
+        aarch64:95 | x86_64:247) sc_name=waitid ;;
+        aarch64:56 | x86_64:257) sc_name=openat ;;
+        *) sc_name="system call $1" ;;
+    esac
+}
+
+# Where process $1's threads wait, from /proc: what a process that runs but
+# gets nowhere is blocked in. A call on a file descriptor names the file:
+# "ioctl on /dev/kgsl-3d0", "read on socket:[1234]"; without the system call,
+# the kernel function: "in kernel futex_wait_queue". $2 says what happened.
+show_threads() {
+    local pid=$1 what=$2 t comm stat state nr fd target wait wchan key n=0 line=""
+    local -A count=()
+    local -a order=()
+    for t in /proc/"$pid"/task/[0-9]*; do
+        { read -r comm < "$t/comm"; } 2>/dev/null || continue
+        { read -r stat < "$t/stat"; } 2>/dev/null || continue
+        stat=${stat##*") "}
+        state=${stat%% *}
+        nr=""
+        { read -r nr fd _ < "$t/syscall"; } 2>/dev/null
+        case $nr in
+            running) wait="running" ;;
+            -1) wait="in user space" ;;
+            "" | *[!0-9]*)
+                # Reading it takes the right to trace the process, which the
+                # kernel may refuse (Yama); the kernel function it sleeps in
+                # takes less. wchan has no newline at its end.
+                wchan=""
+                { read -r wchan < "$t/wchan" || [ -n "$wchan" ]; } 2>/dev/null
+                case $wchan in
+                    "" | 0) wait="(unreadable)" ;;
+                    *) wait="in kernel $wchan" ;;
+                esac
+                ;;
+            *)
+                syscall_name "$nr"
+                wait="in $sc_name"
+                case $sc_name in
+                    ioctl | read | write | recvmsg | recvfrom | accept | accept4 | connect)
+                        target=$(readlink "/proc/$pid/fd/$((fd))" 2>/dev/null) && wait="$wait on $target" ;;
+                esac
+                ;;
+        esac
+        case $state in S | R) ;; *) wait="$wait ($state)" ;; esac
+        n=$((n + 1))
+        key="$comm: $wait"
+        if [ -z "${count["$key"]:-}" ]; then
+            order+=("$key")
+            count["$key"]=0
+        fi
+        count["$key"]=$((${count["$key"]} + 1))
+    done
+    if [ "$n" = 0 ]; then
+        log "$what; its threads could not be read from /proc/$pid/task"
+        return 0
+    fi
+    for key in "${order[@]:0:30}"; do
+        line+="${line:+; }$key"
+        [ "${count["$key"]}" = 1 ] || line+=" ×${count["$key"]}"
+    done
+    [ "${#order[@]}" -le 30 ] || line+="; …"
+    if [ "$n" = 1 ]; then
+        log "$what; where its thread waits: $line"
+    else
+        log "$what; where its $n threads wait: $line"
+    fi
+}
+
 # Says what an exit status from a signal (128 + its number) means; 255 and
 # the like are plain exit codes. A SIGKILL from outside the guest is most
 # likely Android's limit on an app's child processes.
@@ -698,8 +797,8 @@ probe_vrserver() {
 # when it fails. For each start: what it loaded (the capture layer, a Vulkan
 # driver), its environment, and how long it ran. Runs in the background.
 watch_compositor() {
-    local pid i n up maps layer drivers others
-    local wait=${S2Q_COMPOSITOR_WAIT:-90} settle=${S2Q_PROBE_DELAY:-20}
+    local pid i n up maps layer drivers others frames
+    local wait=${S2Q_COMPOSITOR_WAIT:-90} settle=${S2Q_PROBE_DELAY:-20} frame_wait=${S2Q_FRAME_WAIT:-60}
     for n in 1 2 3; do
         pid=""
         for i in $(seq 1 "$wait"); do
@@ -715,6 +814,7 @@ watch_compositor() {
                 log "vrcompositor did not start within $wait s"
                 progress compositor failed
                 show_steamvr_logs 15 vrserver.txt
+                find_pid vrserver && show_threads "$found_pid" "vrserver (pid $found_pid) has not started vrcompositor"
             fi
             return 0
         fi
@@ -743,7 +843,21 @@ watch_compositor() {
             log "vrcompositor environment: $(env_of "$pid")"
             count_processes "with vrcompositor"
         fi
+        # Its first frame, which the capture layer logs. If none comes, where
+        # it waits.
+        frames=no
         while alive "$pid"; do
+            if [ "$frames" = no ] && [ "$up" -ge "$frame_wait" ]; then
+                if [ -n "${S2Q_CAPTURE_LOG:-}" ] &&
+                    grep -qF "[s2q-capture $pid] first frame sent" "$S2Q_CAPTURE_LOG" 2>/dev/null; then
+                    frames=yes
+                else
+                    frames=reported
+                    show_threads "$pid" "vrcompositor (pid $pid) has sent no frame in $up s"
+                    [ -z "${S2Q_CAPTURE_LOG:-}" ] || show_tail "$S2Q_CAPTURE_LOG" 10
+                    find_pid vrserver && show_threads "$found_pid" "vrserver (pid $found_pid), meanwhile"
+                fi
+            fi
             sleep 2
             up=$((up + 2))
         done
@@ -872,6 +986,7 @@ start_steamvr() {
         log "SteamVR: vrserver did not start (see files/logs/steamvr)"
         progress steamvr failed
         show_steamvr_logs 25
+        [ "$rc" = 2 ] && find_pid vrstartup && show_threads "$found_pid" "vrstartup (pid $found_pid) still runs"
         return 1
     fi
     for i in $(seq 1 20); do
@@ -904,6 +1019,7 @@ start_steamvr() {
     log "SteamVR: vrserver runs, but vrcmd could not attach to it"
     progress steamvr failed
     show_steamvr_logs 25
+    find_pid vrserver && show_threads "$found_pid" "vrserver (pid $found_pid) does not answer"
     return 1
 }
 

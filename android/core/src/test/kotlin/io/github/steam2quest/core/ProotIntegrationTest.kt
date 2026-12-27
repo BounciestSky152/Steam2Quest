@@ -55,7 +55,8 @@ class ProotIntegrationTest {
         val selftest = layout.overlay.resolve("session/selftest")
         Files.write(selftest, SELFTEST.toByteArray())
         selftest.toFile().setExecutable(true)
-        writeConf(layout, "S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\nS2Q_PROBE_DELAY=1\n")
+        writeConf(layout, "S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\nS2Q_PROBE_DELAY=1\n" +
+            "S2Q_FRAME_WAIT=2\n")
         startSim(layout)
         val (log, exit) = runSession(layout)
 
@@ -136,6 +137,11 @@ class ProotIntegrationTest {
         // It was preloaded into SteamVR, past the launcher scripts, into the
         // stand-in vrcompositor (s2q-drm-probe, dynamically linked).
         assertTrue("vrcompositor loaded: capture layer no; Vulkan drivers: none; also: libs2q_drm.so libs2q_crash.so" in log, log)
+        // It sends no frame (it has no capture layer), so after S2Q_FRAME_WAIT
+        // the session says where its threads wait: in a system call, or the
+        // kernel function where reading that is refused.
+        assertTrue(Regex("""vrcompositor \(pid \d+\) has sent no frame in \d+ s; where its (thread waits|\d+ threads wait): """ +
+            """(.*; )?vrcompositor: (in |\(unreadable\))""").containsMatchIn(log), log)
         assertTrue("crash reporter: on in SteamVR's processes (log: /var/log/steam2quest/crash.log)" in log, log)
         assertTrue(Regex("""vrcompositor environment: .*LD_PRELOAD=/opt/steam2quest/layer/libs2q_drm\.so""")
             .containsMatchIn(log), log)

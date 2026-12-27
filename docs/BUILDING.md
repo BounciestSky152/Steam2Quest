@@ -302,6 +302,8 @@ processes actually loaded:
 |---|---|
 | `vrserver (pid N) loaded drivers: …` | `driver_steam2quest.so` must be in the list. If it is missing, SteamVR has no headset, and `vrserver.txt` says why. |
 | `vrcompositor started (pid N): …` | vrserver started the compositor, which it does once a headset is active. |
+| `vrcompositor (pid N) has sent no frame in 60 s; where its 23 threads wait: vrcompositor: in ioctl on /dev/kgsl-3d0; VKQueue: in futex ×4; …` | vrcompositor runs, but no frame came through the capture layer. Each of its threads, by name, with the system call it waits in, and the file for a call on one. A wait in an `ioctl on /dev/kgsl-3d0` is for the GPU; in `read`, `recvmsg` or `ppoll` on a socket, for another process (vrserver's threads follow); in `futex`, for another thread. Where the kernel doesn't let the session read the system call, `in kernel …` names the kernel function it sleeps in. `capture.log`'s last lines follow too. |
+| `vrserver (pid N) does not answer; …`, `vrserver (pid N) has not started vrcompositor; …`, `vrstartup (pid N) still runs; …` | The same for a SteamVR process the session gave up waiting for. |
 | `stand-in display: on for vrcompositor,vrserver …; its test: /dev/dri/card0: 226:0, msm 1.12.0; DSI-1 connected, 3360x1760 at 90.00 Hz; vblank every 11.1 ms` | The session preloads the stand-in display into SteamVR. Its test program (`s2q-drm-probe`) found the headset's connector there, with the immersive view's size and refresh rate. 3360x1760 at 90 Hz are the defaults it uses until it reaches the immersive view. |
 | `stand-in display: its test failed (status N)` | The test program did not find a connected connector with a mode, so vrcompositor will likely not find one either. The line before it says what it saw. |
 | `stand-in display: not used, it does not load in this guest (…)` | The library needs a newer glibc than the guest has, or is damaged. SteamVR starts without it. |
@@ -378,6 +380,7 @@ S2Q_DRM_DRIVER=msm               # the driver name it reports
 S2Q_VRSERVER_DIRECT=1            # start vrserver --keepalive itself, not through vrstartup
 S2Q_DISPLAY_MODE=window          # SteamVR extended mode (default: direct, see below)
 S2Q_COMPOSITOR_WAIT=90           # seconds to wait for vrcompositor before saying it did not start
+S2Q_FRAME_WAIT=60                # seconds for vrcompositor's first frame before saying where it waits
 S2Q_PROBE_DELAY=20               # at most this many seconds before reading what vrcompositor loaded
 S2Q_TEST_PICTURE=1               # a test picture on the headset in place of SteamVR and Steam (see below)
 S2Q_TEST_PICTURE_SECONDS=60      # show it this long (default: until the session stops)
