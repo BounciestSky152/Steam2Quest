@@ -8,10 +8,12 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace s2q {
 
@@ -63,6 +65,37 @@ inline std::string Describe(const Picture &p) {
     snprintf(buf, sizeof buf, "%s not black, mean RGB %u %u %u", LitShare(p).c_str(), p.mean[0], p.mean[1],
              p.mean[2]);
     return buf;
+}
+
+// Writes a w x h RGBA8 picture with `stride` bytes per row to `path` as a
+// binary PPM (RGB, alpha dropped). It is written next to `path` first and
+// then renamed, so a reader never sees half of it. The bytes are written as
+// they are: a picture in sRGB looks right in a viewer, a linear one dark.
+inline bool WritePpm(const std::string &path, const void *rgba, uint32_t w, uint32_t h, size_t stride) {
+    if (!rgba || !w || !h || stride < static_cast<size_t>(w) * 4) return false;
+    const std::string part = path + ".part";
+    FILE *f = fopen(part.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fprintf(f, "P6\n%u %u\n255\n", w, h) > 0;
+    std::vector<uint8_t> row(static_cast<size_t>(w) * 3);
+    const auto *base = static_cast<const uint8_t *>(rgba);
+    for (uint32_t y = 0; ok && y < h; y++) {
+        const uint8_t *src = base + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < w; x++) {
+            row[3 * x] = src[4 * x];
+            row[3 * x + 1] = src[4 * x + 1];
+            row[3 * x + 2] = src[4 * x + 2];
+        }
+        ok = fwrite(row.data(), 1, row.size(), f) == row.size();
+    }
+    ok = fclose(f) == 0 && ok;
+    if (ok) ok = rename(part.c_str(), path.c_str()) == 0;
+    if (!ok) {
+        const int err = errno;  // the reason, not remove()'s
+        remove(part.c_str());
+        errno = err;
+    }
+    return ok;
 }
 
 // Counts frames over periods: the first one `first_ns` long, so the first

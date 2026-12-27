@@ -28,6 +28,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -463,6 +464,9 @@ struct Swapchain {
     s2q::FrameStats stats;     // captured presents, for capture.log
     s2q::Picture picture;      // a look at a recent frame
     int64_t picture_ns = 0;    // when
+    bool have_frame = false;   // the readback buffer holds a captured frame
+    bool dumped = false;       // S2Q_CAPTURE_DUMP: a frame was written
+    bool dump_failed = false;  // or could not be
 
     // Capture resources, made on first use.
     uint32_t cap_w = 0, cap_h = 0, cap_stride = 0;
@@ -488,6 +492,7 @@ struct Swapchain {
         if (staging) d->DestroyImage(d->device, staging, nullptr);
         if (staging_mem) d->FreeMemory(d->device, staging_mem, nullptr);
         mapped = nullptr;
+        have_frame = false;
         readback = VK_NULL_HANDLE;
         readback_mem = staging_mem = VK_NULL_HANDLE;
         staging = VK_NULL_HANDLE;
@@ -724,6 +729,46 @@ void LogStats(Swapchain *sc, int64_t now) {
     const std::string picture = recent ? s2q::Describe(sc->picture) : "";
     Log("%s frames: %u sent in %.1f s (%.1f a second)%s%s%s%s", what.c_str(), p.done, p.seconds, p.Rate(), missed,
         timing, picture.empty() ? "" : "; picture: ", picture.c_str());
+}
+
+// S2Q_CAPTURE_DUMP=1: with each stats line (2 s after the first frame, then
+// every 10 s), the frame captured last is written as a PPM, in place of the
+// one before: frames/headset.ppm (frames/window.ppm for a window) next to
+// the capture log, or in S2Q_CAPTURE_DUMP_DIR. It is the frame as it was
+// sent, so a wrong picture on the headset shows whether it was already
+// wrong in vrcompositor. Writing it holds up that present for some
+// milliseconds.
+bool DumpsWanted() {
+    const char *v = getenv("S2Q_CAPTURE_DUMP");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+std::string DumpDir() {
+    const char *dir = getenv("S2Q_CAPTURE_DUMP_DIR");
+    if (dir && *dir) return dir;
+    const char *log = getenv("S2Q_CAPTURE_LOG");
+    const char *slash = log ? strrchr(log, '/') : nullptr;
+    if (slash) return std::string(log, static_cast<size_t>(slash - log)) + "/frames";
+    return "/tmp/s2q-frames";
+}
+
+void DumpFrame(Swapchain *sc) {
+    if (!sc->have_frame || !sc->mapped || !DumpsWanted()) return;
+    const std::string dir = DumpDir();
+    mkdir(dir.c_str(), 0755);  // or it is there already
+    const std::string path = dir + (sc->fake ? "/headset.ppm" : "/window.ppm");
+    const int64_t from = Now();
+    if (!s2q::WritePpm(path, sc->mapped, sc->cap_w, sc->cap_h, sc->cap_stride)) {
+        if (!sc->dump_failed) Log("capture: could not write the frame to %s: %s", path.c_str(), strerror(errno));
+        sc->dump_failed = true;
+        return;
+    }
+    if (!sc->dumped)
+        Log("capture: frame written to %s (%ux%u, %s, in %.0f ms); again with each stats line while "
+            "S2Q_CAPTURE_DUMP is set",
+            path.c_str(), sc->cap_w, sc->cap_h, IsSrgb(sc->format) ? "from an sRGB swapchain" : "from a UNORM swapchain",
+            (Now() - from) / 1e6);
+    sc->dumped = true;
 }
 
 // Records the head pose for a frame vrcompositor is about to render.
@@ -1724,8 +1769,10 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
                 for (size_t k = 0; k < captured.size(); k++) {
                     const Item &it = captured[k];
                     uint32_t index = info->pImageIndices[it.i];
-                    if (it.sc->cap_w == w && index < it.sc->images.size() && it.sc->readback)
+                    if (it.sc->cap_w == w && index < it.sc->images.size() && it.sc->readback) {
+                        it.sc->have_frame = true;
                         sent[k] = Publish(it.sc, index);
+                    }
                 }
             }
         }
@@ -1735,7 +1782,10 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
         for (size_t k = 0; k < captured.size(); k++) {
             Swapchain *sc = captured[k].sc;
             sc->stats.Note(now, sent[k], now - entered, waited);
-            if (sc->stats.Due(now)) LogStats(sc, now);
+            if (sc->stats.Due(now)) {
+                LogStats(sc, now);
+                DumpFrame(sc);
+            }
         }
     }
 

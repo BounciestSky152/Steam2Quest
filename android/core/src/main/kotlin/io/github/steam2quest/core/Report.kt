@@ -7,9 +7,11 @@ import java.nio.file.Path
 /**
  * One text file with what is needed to see what a session did: the session
  * log, the compositor capture log, the stand-in display's log, SteamVR's
- * logs, what s2q-frame-facts read from SteamVR's binaries, and the app's own
- * log. The app's "Save report" button writes it to Download, so `adb pull`
- * gets all of it in one go. Every section starts with a line `===== <name>`.
+ * logs, what s2q-frame-facts read from SteamVR's binaries, the frames the
+ * capture layer wrote (S2Q_CAPTURE_DUMP; named, not included), the app's
+ * processes when it was saved, and the app's own log. The app's "Save
+ * report" button writes it to Download, so `adb pull` gets all of it in one
+ * go. Every section starts with a line `===== <name>`.
  */
 object Report {
     const val FILE_NAME = "steam2quest-report.txt"
@@ -18,14 +20,21 @@ object Report {
     const val APP_LINES = 400
     const val FACTS_LINES = 5000
     private const val FACTS = "frame-facts.txt"
+    private const val FRAMES = "frames"
     private const val MAX_BYTES = 256 * 1024
     private const val MAX_FACTS_BYTES = 512 * 1024
 
     /**
      * The report for [layout]'s logs. [header] lines go first (build, device,
-     * time); [appLog] is the app's own log, if it could be read.
+     * time); [appLog] is the app's own log, if it could be read, and
+     * [processes] the app's processes, if they were listed.
      */
-    fun build(layout: RuntimeLayout, header: List<String>, appLog: String? = null): String = buildString {
+    fun build(
+        layout: RuntimeLayout,
+        header: List<String>,
+        appLog: String? = null,
+        processes: List<Processes.Info>? = null,
+    ): String = buildString {
         append("Steam2Quest report\n")
         for (line in header) append(line).append('\n')
         val logs = layout.logs
@@ -46,6 +55,18 @@ object Report {
             append(firstLines(LogTail.readHead(facts, MAX_FACTS_BYTES), FACTS_LINES))
         } else {
             append("\n===== $FACTS: none\n")
+        }
+        // Pictures: only their names here.
+        val frames = files(logs.resolve(FRAMES)).filter { !it.fileName.toString().endsWith(".part") }
+        if (frames.isNotEmpty()) {
+            append("\n===== $FRAMES (S2Q_CAPTURE_DUMP's pictures, not in this report; docs/BUILDING.md says how to fetch them)\n")
+            for (f in frames) {
+                append("${f.fileName}: ${Files.size(f)} bytes, written ${Files.getLastModifiedTime(f)}\n")
+            }
+        }
+        if (processes != null) {
+            append("\n===== processes of this app when the report was saved (${processes.size})\n")
+            for (line in Processes.describe(processes)) append(line).append('\n')
         }
         if (appLog != null) {
             append("\n===== app log (last $APP_LINES lines)\n")

@@ -300,6 +300,61 @@ class CoreTest {
     }
 
     @Test
+    fun reportNamesFramesAndListsProcesses() {
+        Files.createDirectories(layout.logs.resolve("frames"))
+        Files.write(layout.logs.resolve("frames/headset.ppm"), "P6\n1 1\n255\nabc".toByteArray())
+        Files.write(layout.logs.resolve("frames/window.ppm.part"), "half".toByteArray())
+        val procs = listOf(Processes.Info(7, 1, "S", 2048, "vrserver", "/opt/vrserver --keepalive"))
+
+        val report = Report.build(layout, listOf("build: abc1234"), processes = procs)
+        val sections = report.lines().filter { it.startsWith("===== ") }
+        assertTrue(sections.contains("===== frames (S2Q_CAPTURE_DUMP's pictures, not in this report; " +
+            "docs/BUILDING.md says how to fetch them)"), sections.toString())
+        assertTrue(sections.contains("===== processes of this app when the report was saved (1)"), sections.toString())
+        // The picture is named, not included; a half-written one not even named.
+        assertTrue(Regex("""\nheadset\.ppm: 14 bytes, written \d{4}-""").containsMatchIn(report), report)
+        assertFalse("abc" in report.substringAfter("===== frames"), report)
+        assertFalse("window.ppm" in report, report)
+        assertTrue("      7       1  S       2  vrserver         /opt/vrserver --keepalive\n" in report, report)
+        // Without frames or a process list, neither section.
+        Files.delete(layout.logs.resolve("frames/headset.ppm"))
+        val plain = Report.build(layout, listOf("build: abc1234"))
+        assertFalse("===== frames" in plain || "===== processes" in plain, plain)
+    }
+
+    @Test
+    fun processesComeFromProc() {
+        val proc = Files.createDirectories(tmp.resolve("proc"))
+        fun process(dir: String, status: String, cmdline: String? = null) {
+            val d = Files.createDirectories(proc.resolve(dir))
+            Files.write(d.resolve("status"), status.toByteArray())
+            if (cmdline != null) Files.write(d.resolve("cmdline"), cmdline.toByteArray())
+        }
+        process("self", "Name:\tjava\nUid:\t1000\t1000\t1000\t1000\n")
+        process("100", "Name:\tvrserver\nState:\tS (sleeping)\nPPid:\t42\nUid:\t1000\t1000\t1000\t1000\n" +
+            "VmRSS:\t  204800 kB\n", "/opt/bin/vrserver\u0000--keepalive\u0000")
+        process("101", "Name:\tvrcompositor\nState:\tR (running)\nPPid:\t100\nUid:\t1000\t1000\t1000\t1000\n", "")
+        process("102", "Name:\tinit\nState:\tS (sleeping)\nPPid:\t0\nUid:\t0\t0\t0\t0\n", "/init")  // another user's
+        process("99", "Name:\tlong\nState:\tZ (zombie)\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n", "x".repeat(500))
+        Files.createDirectories(proc.resolve("103"))  // gone while being read: no status
+        Files.createDirectories(proc.resolve("sys"))
+
+        val list = Processes.list(proc)
+        assertEquals(listOf(99, 100, 101), list.map { it.pid })
+        val server = list[1]
+        assertEquals(Processes.Info(100, 42, "S", 204800, "vrserver", "/opt/bin/vrserver --keepalive"), server)
+        assertEquals(Processes.Info(101, 100, "R", -1, "vrcompositor", ""), list[2])
+        assertEquals(Processes.MAX_COMMAND + 3, list[0].command.length)
+        val lines = Processes.describe(list)
+        assertEquals("    pid    ppid st  rss MB  name             command", lines[0])
+        assertEquals("    100      42  S     200  vrserver         /opt/bin/vrserver --keepalive", lines[2])
+        assertEquals("    101     100  R       -  vrcompositor     ", lines[3])
+        // Another user's list, or none when /proc can't be read.
+        assertEquals(listOf(102), Processes.list(proc, uid = "0").map { it.pid })
+        assertEquals(emptyList(), Processes.list(tmp.resolve("no-proc")))
+    }
+
+    @Test
     fun reportHasEveryLogInSections() {
         Files.createDirectories(layout.logs.resolve("steamvr"))
         Files.write(layout.sessionLog, (1..500).joinToString("") { "line $it\n" }.toByteArray())

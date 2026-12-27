@@ -22,6 +22,7 @@
 
 #include "s2q/bridge_client.hpp"
 #include "s2q/bridge_server.hpp"
+#include "s2q/frame_stats.hpp"
 
 namespace {
 
@@ -87,18 +88,6 @@ void Synthesize(s2q_tracking *t, double sec, bool still) {
         hand.touches = S2Q_TOUCH_THUMBREST | (hand.trigger > 0.05f ? S2Q_TOUCH_TRIGGER : 0);
         hand.battery = 0.8f;
     }
-}
-
-bool WritePpm(const std::string &path, const uint8_t *data, uint32_t w, uint32_t h,
-              uint32_t stride) {
-    FILE *f = fopen(path.c_str(), "wb");
-    if (!f) return false;
-    fprintf(f, "P6\n%u %u\n255\n", w, h);
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *row = data + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0; x < w; x++) fwrite(row + x * 4, 1, 3, f);
-    }
-    return fclose(f) == 0;
 }
 
 }  // namespace
@@ -207,7 +196,7 @@ int main(int argc, char **argv) {
             const s2q_frame_slot *s = server.FrameSlot(slot);
             if (!dump_dir.empty() && frames % static_cast<uint64_t>(rate) == 1) {
                 std::string path = dump_dir + "/frame-" + std::to_string(s->frame_index) + ".ppm";
-                if (!WritePpm(path, server.FrameData(slot), server.frame_width(),
+                if (!s2q::WritePpm(path, server.FrameData(slot), server.frame_width(),
                               server.frame_height(), server.frame_stride())) {
                     fprintf(stderr, "sim: could not write %s\n", path.c_str());
                 }

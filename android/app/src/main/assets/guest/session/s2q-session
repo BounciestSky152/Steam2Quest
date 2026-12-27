@@ -15,6 +15,7 @@
 #   S2Q_DRM=0                   (no stand-in display for vrcompositor)
 #   S2Q_DRM_PRELOAD=global      (preload it through /etc/ld.so.preload too)
 #   S2Q_TEST_PICTURE=1          (a test picture on the headset instead of SteamVR and Steam)
+#   S2Q_CAPTURE_DUMP=1          (vrcompositor's frame as a picture in logs/frames, every 10 s)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -143,6 +144,12 @@ if [ -f "$S2Q/layer/libVkLayer_s2q_capture.so" ] && [ "${S2Q_CAPTURE:-1}" != 0 ]
     export S2Q_CAPTURE=1
     export S2Q_CAPTURE_LOG="${S2Q_CAPTURE_LOG:-/var/log/steam2quest/capture.log}"
     log "compositor capture layer installed (log: $S2Q_CAPTURE_LOG)"
+    # Last session's pictures would pass for this one's.
+    frames_dir=${S2Q_CAPTURE_DUMP_DIR:-${S2Q_CAPTURE_LOG%/*}/frames}
+    rm -f "$frames_dir/headset.ppm" "$frames_dir/window.ppm"
+    if [ "${S2Q_CAPTURE_DUMP:-0}" != 0 ]; then
+        log "frame pictures on: vrcompositor's frame goes to $frames_dir every 10 s (S2Q_CAPTURE_DUMP=1)"
+    fi
 else
     rm -f "$layer_json"
     log "compositor capture layer: not installed"

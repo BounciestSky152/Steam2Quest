@@ -62,6 +62,9 @@ constexpr uint32_t kEyeW = 64, kEyeH = 48, kW = kEyeW * 2, kH = kEyeH;
 s2q::BridgeServer g_server;
 std::string g_log;  // the layer's log file
 
+// Where S2Q_CAPTURE_DUMP writes the headset's frame: frames/ next to the log.
+std::string DumpPath() { return g_log.substr(0, g_log.rfind('/')) + "/frames/headset.ppm"; }
+
 std::string ReadFile(const std::string &path) {
     std::string out;
     if (FILE *f = fopen(path.c_str(), "r")) {
@@ -691,6 +694,23 @@ void TestPresents() {
             CHECK(sscanf(line.c_str() + pic, "picture: 100%% not black, mean RGB %u %u %u", &r, &g, &b) == 3 &&
                   b == 200);
     }
+    // With it, S2Q_CAPTURE_DUMP wrote the frame next to the log: Pattern(200),
+    // without alpha.
+    CHECK(log.find("capture: frame written to " + DumpPath() + " (128x48, from a UNORM swapchain, in ") !=
+          std::string::npos);
+    const std::string ppm = ReadFile(DumpPath());
+    const std::string header = "P6\n" + std::to_string(kW) + " " + std::to_string(kH) + "\n255\n";
+    CHECK(ppm.size() == header.size() + kW * kH * 3 && ppm.compare(0, header.size(), header) == 0);
+    if (ppm.size() == header.size() + kW * kH * 3) {
+        int bad = 0;
+        for (uint32_t y = 0; y < kH; y++)
+            for (uint32_t x = 0; x < kW; x++) {
+                uint8_t want[4];
+                Pattern(x, y, 200, want);
+                if (std::memcmp(ppm.data() + header.size() + (y * kW + x) * 3, want, 3) != 0) bad++;
+            }
+        CHECK(bad == 0);
+    }
 
     vkDestroyFence(gpu.device, acquire_fence, nullptr);
     vkDestroyFence(gpu.device, present_fence, nullptr);
@@ -840,6 +860,7 @@ int main() {
     setenv("S2Q_BRIDGE_SOCKET", sock.c_str(), 1);
     setenv("S2Q_CAPTURE_PROCESS", "*", 1);
     setenv("S2Q_CAPTURE_LOG", log.c_str(), 1);
+    setenv("S2Q_CAPTURE_DUMP", "1", 1);
     if (!HasLayer()) {
         fprintf(stderr, "VK_LAYER_S2Q_capture is not installed (run this test through ctest)\n");
         return 1;
@@ -859,6 +880,9 @@ int main() {
         fclose(f);
     }
     unlink(log.c_str());
+    unlink(DumpPath().c_str());
+    unlink((std::string(dir) + "/frames/window.ppm").c_str());
+    rmdir((std::string(dir) + "/frames").c_str());
     rmdir(dir);
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

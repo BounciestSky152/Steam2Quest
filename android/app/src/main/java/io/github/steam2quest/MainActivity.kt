@@ -23,6 +23,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.steam2quest.core.InstallCancelled
+import io.github.steam2quest.core.Processes
 import io.github.steam2quest.core.Report
 import io.github.steam2quest.core.RuntimeInstaller
 import java.io.File
@@ -290,7 +291,8 @@ class MainActivity : Activity() {
                     "session: running=${SessionService.running}, last exit=${SessionService.lastExitCode}, " +
                         "killed=${SessionService.lastKilled}, last error=${SessionService.lastError}",
                 )
-                val name = writeToDownloads(Report.FILE_NAME, Report.build(layout, header, appLog()))
+                val report = Report.build(layout, header, appLog(), Processes.list())
+                val name = writeToDownloads(Report.FILE_NAME, report)
                 getString(R.string.report_saved, "${Environment.DIRECTORY_DOWNLOADS}/$name")
             } catch (e: Throwable) {  // Errors too: a report must never take the app down
                 Log.e(S2q.TAG, "report failed", e)

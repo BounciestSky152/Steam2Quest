@@ -364,6 +364,40 @@ void TestFrameStats() {
     CHECK(p.done == 0 && p.missed == 0 && p.age_ms == -1 && p.busy_max_ms == 0 && p.Rate() == 0);
 }
 
+void TestWritePpm() {
+    // 3 x 2 pixels, with 8 bytes of padding after each row.
+    const uint32_t w = 3, h = 2, stride = w * 4 + 8;
+    std::vector<uint8_t> px(static_cast<size_t>(stride) * h, 0xEE);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t *p = &px[y * stride + x * 4];
+            p[0] = static_cast<uint8_t>(10 * x), p[1] = static_cast<uint8_t>(100 + y), p[2] = 7, p[3] = 0;
+        }
+    char dir[] = "/tmp/s2q-ppm-XXXXXX";
+    REQUIRE(mkdtemp(dir) != nullptr);
+    const std::string path = std::string(dir) + "/frame.ppm";
+    CHECK(WritePpm(path, px.data(), w, h, stride));
+    FILE *f = fopen(path.c_str(), "rb");
+    REQUIRE(f != nullptr);
+    std::string data(64, '\0');
+    data.resize(fread(&data[0], 1, data.size(), f));
+    fclose(f);
+    const std::string header = "P6\n3 2\n255\n";
+    CHECK(data.size() == header.size() + w * h * 3);
+    CHECK(data.compare(0, header.size(), header) == 0);
+    const std::string rgb = data.substr(header.size());
+    const uint8_t want[] = {0, 100, 7, 10, 100, 7, 20, 100, 7, 0, 101, 7, 10, 101, 7, 20, 101, 7};
+    CHECK(rgb.size() == sizeof want && memcmp(rgb.data(), want, sizeof want) == 0);
+    // No .part left behind; a picture that can't be written leaves nothing.
+    struct stat st;
+    CHECK(stat((path + ".part").c_str(), &st) != 0);
+    CHECK(!WritePpm(path, px.data(), w, h, w * 4 - 1));
+    CHECK(!WritePpm(std::string(dir) + "/missing/frame.ppm", px.data(), w, h, stride));
+    CHECK(stat((std::string(dir) + "/missing/frame.ppm.part").c_str(), &st) != 0);
+    remove(path.c_str());
+    rmdir(dir);
+}
+
 void TestTestPicture() {
     namespace tp = s2q::test_picture;
     const uint32_t w = 400, h = 200, stride = w * 4 + 12;  // with padding after each row
@@ -444,6 +478,7 @@ int main() {
         {"filesystem socket", TestFilesystemSocket},
         {"disconnects", TestDisconnects},
         {"frame stats", TestFrameStats},
+        {"PPM pictures", TestWritePpm},
         {"test picture", TestTestPicture},
     };
     for (auto &t : tests) {

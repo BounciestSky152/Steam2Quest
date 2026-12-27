@@ -194,6 +194,9 @@ a session.
    - the session log, SteamVR's logs, the capture log and the stand-in
      display's log;
    - the frame facts (see below);
+   - the names of the frame pictures, if there are any (see Frame pictures);
+   - the app's processes when you saved it: whether vrserver and
+     vrcompositor were still running, and which started which;
    - the app's own log.
 
    Get it with:
@@ -291,6 +294,31 @@ If SteamVR stops sending frames for 5 s, the panel comes back by itself with
 `No new frame from SteamVR for N s.`, over the last frame. It closes again
 when frames come. Hold both thumbsticks down to show or hide it at any time.
 
+### Frame pictures
+
+If the headset shows a picture, but a wrong one (garbled, flipped, too dark,
+wrong colours), check whether it was already wrong in vrcompositor. With
+`S2Q_CAPTURE_DUMP=1` in `session.conf`, the capture layer writes the frame it
+sends as a picture with each stats line (2 s after the first frame, then
+every 10 s), replacing the one before. Writing one delays a frame by some
+milliseconds.
+
+```bash
+adb shell "run-as io.github.bounciestsky152.steam2quest sh -c 'mkdir -p files/home/.config/steam2quest && echo S2Q_CAPTURE_DUMP=1 >> files/home/.config/steam2quest/session.conf'"
+```
+
+Fetch it after the session has shown a few frames:
+
+```bash
+adb exec-out run-as io.github.bounciestsky152.steam2quest cat files/logs/frames/headset.ppm > headset.ppm
+```
+
+`headset.ppm` holds both eyes side by side, left eye first, as the bytes
+vrcompositor wrote. `capture.log` says whether they came from an sRGB or a
+UNORM swapchain. If the picture looks right here but wrong on the headset,
+it went wrong on the way (the test picture checks that way on its own). The
+session deletes the last session's pictures when it starts.
+
 ## Session overrides
 
 `s2q-session` reads `~/.config/steam2quest/session.conf` inside the guest,
@@ -306,6 +334,7 @@ S2Q_CAPTURE=0                    # don't install the compositor capture layer
 S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
 S2Q_CAPTURE_PACING=0             # don't hold the headset's FIFO presents to its refresh rate
+S2Q_CAPTURE_DUMP=1               # write vrcompositor's frame to logs/frames every 10 s (see Frame pictures)
 S2Q_DRM=0                        # don't preload the stand-in display into SteamVR
 S2Q_DRM_PRELOAD=global           # also preload it through the guest's /etc/ld.so.preload (see below)
 S2Q_DRM_PROCESS=vrcompositor     # the processes it acts in (default vrcompositor,vrserver; "*": any)
