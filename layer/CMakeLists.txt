@@ -191,6 +191,13 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
   add_test(NAME kgsl_display COMMAND kgsl_display_test with-layer)
   set_tests_properties(kgsl_display PROPERTIES TIMEOUT 60 ENVIRONMENT
     "${S2Q_KGSL_ENV};S2Q_CAPTURE=1;S2Q_CAPTURE_PROCESS=kgsl_display_test;S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/with-layer.log")
+  # Loaded where it isn't active, as in every Vulkan program of the session.
+  add_test(NAME kgsl_display_elsewhere_on_kgsl COMMAND kgsl_display_test elsewhere-on-kgsl)
+  set_tests_properties(kgsl_display_elsewhere_on_kgsl PROPERTIES TIMEOUT 60 ENVIRONMENT
+    "${S2Q_KGSL_ENV};S2Q_CAPTURE=1;S2Q_CAPTURE_PROCESS=vrcompositor;S2Q_KGSL_DEVICE=${S2Q_KGSL_ICD};S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/elsewhere-on-kgsl.log")
+  add_test(NAME kgsl_display_elsewhere COMMAND kgsl_display_test elsewhere)
+  set_tests_properties(kgsl_display_elsewhere PROPERTIES TIMEOUT 60 ENVIRONMENT
+    "${S2Q_KGSL_ENV};S2Q_CAPTURE=1;S2Q_CAPTURE_PROCESS=vrcompositor;S2Q_KGSL_DEVICE=${CMAKE_BINARY_DIR}/kgsl-icd/no-such-device;S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/elsewhere.log")
   add_test(NAME kgsl_display_without_layer COMMAND kgsl_display_test without-layer)
   set_tests_properties(kgsl_display_without_layer PROPERTIES TIMEOUT 60 ENVIRONMENT
     "${S2Q_KGSL_ENV};S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/without-layer.log")

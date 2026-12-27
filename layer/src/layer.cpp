@@ -1930,6 +1930,13 @@ bool IsDisplayExtension(const char *name) {
     return false;
 }
 
+// Whether the GPU is reached through KGSL here (S2Q_KGSL_DEVICE: another path
+// to look for, for tests).
+bool OnKgsl() {
+    const char *path = getenv("S2Q_KGSL_DEVICE");
+    return access(path && *path ? path : "/dev/kgsl-3d0", F_OK) == 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *alloc,
                                               VkInstance *instance) {
     auto *link = static_cast<VkLayerInstanceCreateInfo *>(const_cast<void *>(info->pNext));
@@ -1944,7 +1951,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
     VkInstanceCreateInfo ci = *info;
     std::vector<const char *> down;
     std::string withheld;
-    if (active) {
+    // Where the layer isn't active, it doesn't answer for a display, but on
+    // KGSL a program is better off with the GPU and no display than with
+    // neither: the loader then reports no displays.
+    if (active || OnKgsl()) {
         for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
             const char *e = info->ppEnabledExtensionNames[i];
             if (!IsDisplayExtension(e)) {
@@ -1997,6 +2007,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
         Log("active in %s; instance extensions: %s", program_invocation_short_name, exts.c_str());
         if (!withheld.empty())
             Log("the headset's display stands in for %s: the driver isn't asked for them", withheld.c_str());
+    } else if (!withheld.empty()) {
+        Log("%s asked for %s, which Turnip on KGSL refuses with its GPU: left out, so it has the GPU and no display",
+            program_invocation_short_name, withheld.c_str());
     }
     return VK_SUCCESS;
 }

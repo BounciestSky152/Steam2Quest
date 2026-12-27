@@ -205,8 +205,11 @@ for one, the way ALVR's Linux layer does:
    `VK_EXT_direct_mode_display` and both acquire extensions). This matters
    on the Quest: Turnip on KGSL gives no GPU to an instance that enabled
    `VK_KHR_display`. The loader still offers their functions, because it goes
-   by what the application asked for. `layer/tests/kgsl_icd.c` stands in for
-   that driver in the tests.
+   by what the application asked for. The session loads the layer into every
+   Vulkan program, and it acts only in `vrcompositor`. Elsewhere on KGSL, it
+   leaves the same extensions out, so a program that asks for them gets the
+   GPU and no display, and `capture.log` names it. `layer/tests/kgsl_icd.c`
+   stands in for that driver in the tests.
 2. **Owned swapchains.** Swapchains on that surface are made of ordinary
    images the layer creates. Acquire hands them out in turn and signals the
    app's semaphore or fence on a queue. Presents are paced the way the

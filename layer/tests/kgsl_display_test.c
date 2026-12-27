@@ -5,6 +5,10 @@
 //   kgsl_display_test with-layer      the layer active: the GPU is there, the
 //                                     headset's display too, and the driver
 //                                     was never asked for VK_KHR_display
+//   kgsl_display_test elsewhere-on-kgsl  the layer loaded but not active, on a
+//                                     KGSL device: the GPU, no display
+//   kgsl_display_test elsewhere       the same off KGSL: the layer passes the
+//                                     extensions on, and the driver refuses
 //   kgsl_display_test without-layer   no layer: the driver refuses, as Turnip
 //                                     does (so the first test means something)
 //
@@ -66,9 +70,11 @@ static int lists(const char *list, const char *ext) {
 }
 
 int main(int argc, char **argv) {
-    const int with_layer = argc > 1 && !strcmp(argv[1], "with-layer");
-    if (argc < 2 || (!with_layer && strcmp(argv[1], "without-layer"))) {
-        fprintf(stderr, "usage: kgsl_display_test with-layer|without-layer\n");
+    const char *how = argc > 1 ? argv[1] : "";
+    const int with_layer = !strcmp(how, "with-layer");
+    const int on_kgsl = !strcmp(how, "elsewhere-on-kgsl");
+    if (!with_layer && !on_kgsl && strcmp(how, "elsewhere") && strcmp(how, "without-layer")) {
+        fprintf(stderr, "usage: kgsl_display_test with-layer|elsewhere-on-kgsl|elsewhere|without-layer\n");
         return 2;
     }
     const char *log = getenv("S2Q_TEST_ICD_LOG");
@@ -115,17 +121,17 @@ int main(int argc, char **argv) {
     const said gpus = driver_said("gpus");
     printf("vkEnumeratePhysicalDevices: %d, %u GPU(s); the driver: %s\n", r, count, gpus.text);
 
-    if (!with_layer) {
+    if (!with_layer && !on_kgsl) {
         // The driver stands in for Turnip on KGSL only if it refuses here.
-        CHECK(r != VK_SUCCESS || count == 0, "without the layer, the driver gave the GPU to an instance with VK_KHR_display");
-        CHECK(lists(given, VK_KHR_DISPLAY_EXTENSION_NAME), "without the layer, the driver wasn't asked for VK_KHR_display");
+        CHECK(r != VK_SUCCESS || count == 0, "%s, the driver gave the GPU to an instance with VK_KHR_display", how);
+        CHECK(lists(given, VK_KHR_DISPLAY_EXTENSION_NAME), "%s, the driver wasn't asked for VK_KHR_display", how);
         CHECK(!strncmp(gpus.text, "refused", 7), "the driver didn't refuse");
         vkDestroyInstance(instance, NULL);
-        if (!g_failed) printf("ok: without the layer, no GPU, as with Turnip on KGSL\n");
+        if (!g_failed) printf("ok: %s, the driver was asked for VK_KHR_display and gave no GPU, as Turnip on KGSL\n", how);
         return g_failed;
     }
 
-    CHECK(r == VK_SUCCESS && count == 1, "no GPU with the layer (vkEnumeratePhysicalDevices: %d, %u)", r, count);
+    CHECK(r == VK_SUCCESS && count == 1, "no GPU (vkEnumeratePhysicalDevices: %d, %u)", r, count);
     // What the driver got: the rest of the application's extensions.
     static const char *withheld[] = {
         VK_KHR_DISPLAY_EXTENSION_NAME,
@@ -152,6 +158,21 @@ int main(int argc, char **argv) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(gpu, &props);
     printf("GPU: %s\n", props.deviceName);
+
+    if (on_kgsl) {
+        // No one stands in for a display here: the loader says there is none.
+        PFN_vkGetPhysicalDeviceDisplayPropertiesKHR get_displays = (PFN_vkGetPhysicalDeviceDisplayPropertiesKHR)
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceDisplayPropertiesKHR");
+        CHECK(get_displays != NULL, "the loader doesn't offer vkGetPhysicalDeviceDisplayPropertiesKHR");
+        if (get_displays) {
+            count = 1;
+            r = get_displays(gpu, &count, NULL);
+            CHECK(r == VK_SUCCESS && count == 0, "displays: %d, %u (expected none)", r, count);
+        }
+        vkDestroyInstance(instance, NULL);
+        if (!g_failed) printf("ok: elsewhere on KGSL, the GPU and no display\n");
+        return g_failed;
+    }
 
     // The headset's display, as the compositor finds it: through the
     // functions the loader still offers for the extensions it was asked for.
