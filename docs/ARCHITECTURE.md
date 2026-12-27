@@ -200,7 +200,13 @@ for one, the way ALVR's Linux layer does:
    display sized like the Quest's (both eyes side by side) at its refresh
    rate. Acquiring that display succeeds, and so does creating a display-plane
    surface on it. The instance extensions involved are provided by the layer,
-   so this works on a driver that has none of them.
+   so this works on a driver that has none of them. The driver isn't even
+   asked for them (`VK_KHR_display`, `VK_KHR_get_display_properties2`,
+   `VK_EXT_direct_mode_display` and both acquire extensions). This matters
+   on the Quest: Turnip on KGSL gives no GPU to an instance that enabled
+   `VK_KHR_display`. The loader still offers their functions, because it goes
+   by what the application asked for. `layer/tests/kgsl_icd.c` stands in for
+   that driver in the tests.
 2. **Owned swapchains.** Swapchains on that surface are made of ordinary
    images the layer creates. Acquire hands them out in turn and signals the
    app's semaphore or fence on a queue. Presents are paced the way the

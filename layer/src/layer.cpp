@@ -1909,6 +1909,27 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *name);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetPhysicalDeviceProcAddr(VkInstance instance, const char *name);
 
+// The display extensions the layer answers in full when active (InstanceHook):
+// the driver never sees their calls, so it isn't asked for them. That matters
+// on the Quest: Turnip on KGSL gives an instance that enabled VK_KHR_display
+// no GPU at all ("I can't KHR_display", in Mesa's tu_knl_kgsl.cc), and the
+// others build on it. The loader keeps offering their functions, because it
+// goes by what the application enabled. VK_EXT_display_surface_counter still
+// goes down: the layer passes its query on for other surfaces.
+constexpr const char *kDisplayExtensions[] = {
+    VK_KHR_DISPLAY_EXTENSION_NAME,
+    VK_KHR_GET_DISPLAY_PROPERTIES_2_EXTENSION_NAME,
+    VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME,
+    "VK_EXT_acquire_xlib_display",  // its header needs Xlib
+    VK_EXT_ACQUIRE_DRM_DISPLAY_EXTENSION_NAME,
+};
+
+bool IsDisplayExtension(const char *name) {
+    for (const char *e : kDisplayExtensions)
+        if (!strcmp(name, e)) return true;
+    return false;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *alloc,
                                               VkInstance *instance) {
     auto *link = static_cast<VkLayerInstanceCreateInfo *>(const_cast<void *>(info->pNext));
@@ -1919,13 +1940,31 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
     PFN_GetPhysicalDeviceProcAddr gpdpa = link->u.pLayerInfo->pfnNextGetPhysicalDeviceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
 
+    const bool active = ProcessWanted();
+    VkInstanceCreateInfo ci = *info;
+    std::vector<const char *> down;
+    std::string withheld;
+    if (active) {
+        for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+            const char *e = info->ppEnabledExtensionNames[i];
+            if (!IsDisplayExtension(e)) {
+                down.push_back(e);
+                continue;
+            }
+            withheld += withheld.empty() ? "" : ", ";
+            withheld += e;
+        }
+        ci.enabledExtensionCount = static_cast<uint32_t>(down.size());
+        ci.ppEnabledExtensionNames = down.data();
+    }
+
     auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
-    VkResult r = create(info, alloc, instance);
+    VkResult r = create(&ci, alloc, instance);
     if (r != VK_SUCCESS) return r;
 
     auto *id = new InstanceData;
     id->instance = *instance;
-    id->active = ProcessWanted();
+    id->active = active;
     id->next_gipa = gipa;
     id->next_gpdpa = gpdpa;
 #define LOAD_I(name) id->name = reinterpret_cast<PFN_vk##name>(gipa(*instance, "vk" #name))
@@ -1956,6 +1995,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
             exts += info->ppEnabledExtensionNames[i];
         }
         Log("active in %s; instance extensions: %s", program_invocation_short_name, exts.c_str());
+        if (!withheld.empty())
+            Log("the headset's display stands in for %s: the driver isn't asked for them", withheld.c_str());
     }
     return VK_SUCCESS;
 }

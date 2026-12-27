@@ -176,6 +176,25 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
   add_test(NAME capture_layer COMMAND capture_test)
   set(S2Q_CAPTURE_ENV "XDG_DATA_HOME=${S2Q_TEST_XDG};VK_DRIVER_FILES=${S2Q_LAVAPIPE_ICD};VK_ICD_FILENAMES=${S2Q_LAVAPIPE_ICD};S2Q_CAPTURE=1")
   set_tests_properties(capture_layer PROPERTIES TIMEOUT 120 ENVIRONMENT "${S2Q_CAPTURE_ENV}")
+  # Over a stand-in for Turnip on KGSL, which gives no GPU to an instance that
+  # enabled VK_KHR_display: with the layer, the compositor's direct-mode
+  # instance gets the GPU and the headset's display; without, nothing.
+  add_library(s2q_test_kgsl_icd MODULE tests/kgsl_icd.c)
+  target_include_directories(s2q_test_kgsl_icd PRIVATE ${Vulkan_INCLUDE_DIRS})
+  set(S2Q_KGSL_ICD ${CMAKE_BINARY_DIR}/kgsl-icd/kgsl_icd.json)
+  file(GENERATE OUTPUT ${S2Q_KGSL_ICD} CONTENT
+       "{ \"file_format_version\": \"1.0.1\", \"ICD\": { \"library_path\": \"$<TARGET_FILE:s2q_test_kgsl_icd>\", \"api_version\": \"1.3.0\" } }\n")
+  add_executable(kgsl_display_test tests/kgsl_display_test.c)
+  target_link_libraries(kgsl_display_test PRIVATE Vulkan::Vulkan)
+  add_dependencies(kgsl_display_test VkLayer_s2q_capture s2q_test_kgsl_icd)
+  set(S2Q_KGSL_ENV "XDG_DATA_HOME=${S2Q_TEST_XDG};VK_DRIVER_FILES=${S2Q_KGSL_ICD};VK_ICD_FILENAMES=${S2Q_KGSL_ICD};S2Q_BRIDGE_SOCKET=${CMAKE_BINARY_DIR}/no-bridge.sock")
+  add_test(NAME kgsl_display COMMAND kgsl_display_test with-layer)
+  set_tests_properties(kgsl_display PROPERTIES TIMEOUT 60 ENVIRONMENT
+    "${S2Q_KGSL_ENV};S2Q_CAPTURE=1;S2Q_CAPTURE_PROCESS=kgsl_display_test;S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/with-layer.log")
+  add_test(NAME kgsl_display_without_layer COMMAND kgsl_display_test without-layer)
+  set_tests_properties(kgsl_display_without_layer PROPERTIES TIMEOUT 60 ENVIRONMENT
+    "${S2Q_KGSL_ENV};S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/without-layer.log")
+
   # Again with the stand-in display preloaded, as in the guest: the layer and
   # a real Vulkan driver under its hooks, and the DRM nodes the layer reports.
   if(NOT CMAKE_CXX_FLAGS MATCHES "sanitize" AND NOT CMAKE_C_FLAGS MATCHES "sanitize")

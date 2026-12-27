@@ -412,8 +412,12 @@ The capture layer logs to `files/logs/capture.log` (`/var/log/steam2quest`
 in the guest), next to `session.log`. Its `headset swapchain:` line gives the
 present mode vrcompositor chose and how the layer paces it: `one image per
 vblank` (FIFO, as the Frame's panels would), `the newest image at each vblank`
-(mailbox) or `not paced`. The stand-in display logs to `files/logs/drm.log`.
-That file starts empty at each session.
+(mailbox) or `not paced`. Its first lines name the instance extensions
+vrcompositor asked for and, for direct mode, `the headset's display stands
+in for VK_KHR_display, …: the driver isn't asked for them`. Turnip on KGSL
+gives no GPU to an instance with `VK_KHR_display`, so up to this build
+vrcompositor found no GPU in direct mode. The stand-in display logs to
+`files/logs/drm.log`. That file starts empty at each session.
 
 The session preloads the stand-in display through the environment
 (`LD_PRELOAD`) of the SteamVR tools it starts. If `vrcompositor environment:`
