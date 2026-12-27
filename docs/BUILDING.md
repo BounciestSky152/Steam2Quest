@@ -286,6 +286,7 @@ Each session starts with two lines about the guest's surroundings:
 |---|---|
 | `PRoot: System V IPC emulated; /proc stand-ins: /proc/stat /proc/vmstat … (Android keeps them from apps)` | Android's kernel has no System V IPC, which X servers and their clients use for shared memory (MIT-SHM), so PRoot emulates it. Desktop programs read `/proc/stat` and a few other files that Android keeps from apps, so the app writes stand-ins for the ones it can't read (CPU count, boot time, kernel version) and PRoot shows them in their place. |
 | `guest environment: N of M work; not: io_uring (ENOSYS), sched-fifo (EPERM), … (env-check.txt has each)` | `s2q-env-check` tried the system calls, devices and files that SteamVR, Steam and its browser use. The ones listed don't work in the guest: Android's seccomp filter refuses some (`ENOSYS`), SELinux others (`EACCES`), and an app may not take realtime priority (`EPERM`). Programs get by without most of them; one in a crash's or an error's neighbourhood is a lead. `logs/env-check.txt`, in the report too, has one line per check. |
+| `the GPU driver can't share memory between processes here (dma-heap: EACCES): …` | Turnip on KGSL takes every texture that another process may use from `/dev/dma_heap/system` (or `/dev/ion`), and the app may not use either. SteamVR's compositor draws its own picture without them, but games and gamescope's overlay hand it their textures that way. |
 
 After SteamVR starts, the session reads `/proc` to say what SteamVR's
 processes actually loaded:

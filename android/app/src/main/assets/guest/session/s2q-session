@@ -79,6 +79,13 @@ if [ "${S2Q_ENV_CHECK:-1}" != 0 ] && [ -x "$S2Q/layer/bin/s2q-env-check" ]; then
         "0:summary: "*) log "guest environment: ${env_summary#summary: } (env-check.txt has each)" ;;
         *) log "guest environment: s2q-env-check did not run (status $env_rc): $(head -c 160 "$env_out" | tr '\n' ' ')" ;;
     esac
+    # The one that decides what can show: without shareable GPU memory, a
+    # texture can't go from one process to another.
+    dma_heap=$(sed -n 's/^dma-heap  *\([^ ]*\).*/\1/p' "$env_out" 2>/dev/null)
+    case $dma_heap in
+        ""|ok) ;;
+        *) log "the GPU driver can't share memory between processes here (dma-heap: $dma_heap): SteamVR's own picture can show, but not a game's or Steam's overlay" ;;
+    esac
 fi
 # The capture layer and the stand-in display read theirs (S2Q_CAPTURE_*,
 # S2Q_DRM_*) in SteamVR's processes, so every setting goes into the

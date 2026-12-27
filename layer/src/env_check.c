@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-heap.h>
 #include <linux/filter.h>
 #include <linux/netlink.h>
 #include <linux/seccomp.h>
@@ -31,6 +32,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
@@ -486,6 +488,36 @@ static int check_inet(int family) {
 static int check_inet4(char *d, size_t n) { (void)d, (void)n; return check_inet(AF_INET); }
 static int check_inet6(char *d, size_t n) { (void)d, (void)n; return check_inet(AF_INET6); }
 
+// Memory the GPU driver can share with another process. Turnip on KGSL takes
+// every exportable allocation from the system dma-buf heap, or from ION on
+// older kernels: without one, no texture of a game's or of gamescope's
+// overlay reaches the compositor. Allocates as Turnip does.
+static int check_dma_heap(char *d, size_t n) {
+    int fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        struct dma_heap_allocation_data a = {.len = 65536, .fd_flags = O_RDWR | O_CLOEXEC};
+        int r = ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &a);
+        int err = r == 0 ? 0 : fail();
+        close(fd);
+        if (!err) {
+            close((int)a.fd);
+            snprintf(d, n, "/dev/dma_heap/system: textures can be shared");
+            return 0;
+        }
+        snprintf(d, n, "/dev/dma_heap/system opens but won't allocate: no textures shared");
+        return err;
+    }
+    int heap_err = fail();
+    fd = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        snprintf(d, n, "/dev/ion; /dev/dma_heap/system: %s", errname(heap_err));
+        return 0;
+    }
+    snprintf(d, n, "/dev/dma_heap/system, nor /dev/ion: no textures shared between processes");
+    return heap_err;
+}
+
 // ------------------------------------------------------------------- files
 
 // The path is the check's name: read, or opened read-write (a device).
@@ -537,6 +569,7 @@ static const struct check kChecks[] = {
     {"unix-abstract", check_unix_abstract},
     {"inet", check_inet4},
     {"inet6", check_inet6},
+    {"dma-heap", check_dma_heap},
 };
 
 static const char *const kReadable[] = {
