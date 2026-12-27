@@ -323,6 +323,29 @@ class CoreTest {
     }
 
     @Test
+    fun progressSaysHowFarTheSessionGot() {
+        val waiting = SessionProgress.State.WAITING
+        fun states(steps: List<SessionProgress.Step>) = steps.joinToString(" ") { "${it.id}=${it.state}" }
+        // Nothing yet: every step waits.
+        assertEquals("bridge=WAITING steamvr=WAITING driver=WAITING compositor=WAITING layer=WAITING frames=WAITING",
+            states(SessionProgress.parse("", waiting)))
+        // The last line for a step counts; frames come from the headset.
+        val text = "bridge ok\nsteamvr ok\ndriver failed\ncompositor ok\nlayer ok\ncompositor ended\n" +
+            "\nnonsense\nsteamvr\n"
+        assertEquals("bridge=DONE steamvr=DONE driver=FAILED compositor=FAILED layer=DONE frames=DONE",
+            states(SessionProgress.parse(text, SessionProgress.State.DONE)))
+        assertEquals("bridge=DONE steamvr=SKIPPED driver=WAITING compositor=WAITING layer=WAITING frames=WAITING",
+            states(SessionProgress.parse("bridge ok\nsteamvr skipped\n", waiting)))
+        // The test picture's own steps.
+        assertEquals("bridge=DONE picture=DONE frames=FAILED",
+            states(SessionProgress.parse("bridge ok\npicture ok\n", SessionProgress.State.FAILED)))
+        // A file that isn't there yet.
+        assertEquals(SessionProgress.STEAMVR, SessionProgress.read(tmp.resolve("none.txt"), waiting).map { it.id })
+        Files.write(tmp.resolve("progress.txt"), "bridge failed\n".toByteArray())
+        assertEquals(SessionProgress.State.FAILED, SessionProgress.read(tmp.resolve("progress.txt"), waiting)[0].state)
+    }
+
+    @Test
     fun processesComeFromProc() {
         val proc = Files.createDirectories(tmp.resolve("proc"))
         fun process(dir: String, status: String, cmdline: String? = null) {

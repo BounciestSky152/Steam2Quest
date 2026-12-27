@@ -126,6 +126,17 @@ class ProotIntegrationTest {
         assertTrue(Regex("""opened /dev/dri/card0 as fd \d+ \(master\): headset on connector DSI-1, 2400x1000 at 72\.00 Hz""")
             .containsMatchIn(drmLog), drmLog)
         assertTrue("first WAIT_VBLANK -> ok" in drmLog, drmLog)
+
+        // The panel's progress line: as far as the stand-ins go. They are
+        // shell scripts and s2q-drm-probe, so vrserver loads no driver and
+        // vrcompositor no capture layer.
+        val progressText = Files.readString(layout.logs.resolve(SessionProgress.FILE_NAME))
+        println("===== progress.txt\n$progressText")
+        for (line in listOf("bridge ok", "steamvr ok", "driver failed", "compositor ok", "layer failed")) {
+            assertTrue(line in progressText.lines(), "no \"$line\" in progress.txt:\n$progressText")
+        }
+        val steps = SessionProgress.read(layout.logs.resolve(SessionProgress.FILE_NAME), SessionProgress.State.WAITING)
+        assertEquals(SessionProgress.STEAMVR, steps.map { it.id })
     }
 
     /** S2Q_TEST_PICTURE=1: the session sends the test picture in place of SteamVR and Steam. */
@@ -146,6 +157,9 @@ class ProotIntegrationTest {
         // The immersive view's side received them.
         val received = stopSim()
         assertTrue(received >= 30, "the simulator received $received frames")
+        // The panel's progress line has the test picture's steps.
+        val steps = SessionProgress.read(layout.logs.resolve(SessionProgress.FILE_NAME), SessionProgress.State.DONE)
+        assertEquals("bridge=DONE picture=DONE frames=DONE", steps.joinToString(" ") { "${it.id}=${it.state}" })
     }
 
     /** The installed runtime and what GuestAssets copies from the APK, laid out as the app lays them out. */

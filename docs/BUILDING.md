@@ -264,6 +264,22 @@ way's latency here too. To go back to SteamVR, remove the line from
 
 ## Reading the session log
 
+The headset panel's top line shows how far the session got, one step at a
+time. A green dot is done, a red one failed, an open one not reached yet:
+
+| Step | Done when |
+|---|---|
+| Bridge | The guest reached the immersive view and read live tracking from it (`probe: tracking ok`). |
+| SteamVR | `vrcmd` attached to a running `vrserver`. |
+| Our driver | `vrserver` loaded `driver_steam2quest.so`. |
+| Compositor | `vrserver` started `vrcompositor`. It turns red if it stops. |
+| Capture layer | `vrcompositor` loaded our layer. |
+| Frames | The headset shows SteamVR's frames. It turns red if they stop. |
+
+With the test picture, the steps are Bridge, Test picture and Frames. The
+first red step is where to look in the log. The session also writes them to
+`logs/progress.txt`, and the report includes it.
+
 After SteamVR starts, the session reads `/proc` to say what SteamVR's
 processes actually loaded:
 

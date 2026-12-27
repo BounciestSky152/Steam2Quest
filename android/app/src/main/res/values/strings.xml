@@ -37,6 +37,14 @@
     <string name="panel_ended">The session ended (status %1$d). Start it again from the Steam2Quest window.</string>
     <string name="panel_killed">Android killed the session (SIGKILL), most likely for its limit on an app\'s child processes. Lift the limit as docs/BUILDING.md, Headset setup, step 3 shows, then start again from the Steam2Quest window.</string>
     <string name="panel_error">The session could not start: %1$s</string>
+    <!-- The panel's progress line: how far the session got. -->
+    <string name="step_bridge">Bridge</string>
+    <string name="step_steamvr">SteamVR</string>
+    <string name="step_driver">Our driver</string>
+    <string name="step_compositor">Compositor</string>
+    <string name="step_layer">Capture layer</string>
+    <string name="step_picture">Test picture</string>
+    <string name="step_frames">Frames</string>
 
     <string name="notification_channel">Session</string>
     <string name="notification_title">Steam2Quest is running</string>

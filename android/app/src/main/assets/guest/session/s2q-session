@@ -52,6 +52,11 @@ mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
 SESSION_MARK="$XDG_RUNTIME_DIR/s2q-session.start"
 touch "$SESSION_MARK"
 STEAMVR_LOGS=/var/log/steam2quest/steamvr
+# How far the session got, for the headset panel's progress line: a line
+# "<step> <state>" each time a step changes (see core's SessionProgress).
+PROGRESS=/var/log/steam2quest/progress.txt
+: > "$PROGRESS" 2>/dev/null
+progress() { printf '%s %s\n' "$1" "$2" >> "$PROGRESS" 2>/dev/null; }
 mkdir -p "$HOME/.config" "$HOME/.local/share" "$HOME/.cache"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
 export XDG_SESSION_TYPE=tty XDG_CURRENT_DESKTOP=gamescope
@@ -177,10 +182,15 @@ if [ -S "$BRIDGE" ]; then
     log "bridge socket is there"
     # Proves the guest reaches the app: socket, shared memory, live tracking.
     if [ -x "$S2Q/bin/s2q-bridge-probe" ]; then
-        "$S2Q/bin/s2q-bridge-probe" --socket "$BRIDGE" --timeout 5 2>&1 | sed 's/^/[s2q-session] /'
+        probe_out=$("$S2Q/bin/s2q-bridge-probe" --socket "$BRIDGE" --timeout 5 2>&1)
+        printf '%s\n' "$probe_out" | sed 's/^/[s2q-session] /'
+        case $probe_out in *"probe: tracking ok"*) progress bridge ok ;; *) progress bridge failed ;; esac
+    else
+        progress bridge ok
     fi
 else
     log "no bridge after ${wait_s}s (is the immersive view open?); continuing"
+    progress bridge failed
 fi
 
 # Stand-in display (see docs/ARCHITECTURE.md#the-stand-in-display). The
@@ -607,8 +617,11 @@ probe_vrserver() {
     drivers=${drivers% }
     log "vrserver (pid $pid) loaded drivers: ${drivers:-none}"
     case " $drivers " in
-        *" driver_steam2quest.so "*) ;;
-        *) log "vrserver has not loaded driver_steam2quest.so (or unloaded it), so SteamVR has no headset; vrserver.txt says why" ;;
+        *" driver_steam2quest.so "*) progress driver ok ;;
+        *)
+            log "vrserver has not loaded driver_steam2quest.so (or unloaded it), so SteamVR has no headset; vrserver.txt says why"
+            progress driver failed
+            ;;
     esac
 }
 
@@ -631,11 +644,13 @@ watch_compositor() {
         if [ -z "$pid" ]; then
             if [ "$n" = 1 ]; then
                 log "vrcompositor did not start within $wait s"
+                progress compositor failed
                 show_steamvr_logs 15 vrserver.txt
             fi
             return 0
         fi
         log "vrcompositor started (pid $pid): $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-160)"
+        progress compositor ok
         # Until it has loaded Vulkan (the loader then opens the layers and the
         # driver), or $settle seconds.
         for i in $(seq 1 "$settle"); do
@@ -655,6 +670,7 @@ watch_compositor() {
                 case $maps in *"/$i"*) others="${others:+$others }$i" ;; esac
             done
             log "vrcompositor loaded: capture layer $layer; Vulkan drivers: ${drivers:-none}; also: ${others:-none}"
+            if [ "$layer" = yes ]; then progress layer ok; else progress layer failed; fi
             log "vrcompositor environment: $(env_of "$pid")"
             count_processes "with vrcompositor"
         fi
@@ -663,6 +679,7 @@ watch_compositor() {
             up=$((up + 2))
         done
         log "vrcompositor (pid $pid) ended after about $up s"
+        progress compositor ended
         show_steamvr_logs 15 vrcompositor.txt
         if [ -n "${S2Q_CAPTURE_LOG:-}" ] && [ "$S2Q_CAPTURE_LOG" -nt "$SESSION_MARK" ]; then
             show_tail "$S2Q_CAPTURE_LOG" 10
@@ -781,6 +798,7 @@ start_steamvr() {
     if kill -0 "$pid" 2>/dev/null; then pids+=("$pid"); fi  # if the launcher stays around
     if [ "$rc" != 0 ]; then
         log "SteamVR: vrserver did not start (see files/logs/steamvr)"
+        progress steamvr failed
         show_steamvr_logs 25
         return 1
     fi
@@ -794,6 +812,7 @@ start_steamvr() {
         if kill -0 "$pid" 2>/dev/null; then
             pids+=("$pid")
             log "SteamVR: vrserver is answering"
+            progress steamvr ok
             # What vrserver said about our driver, if it logged yet.
             if [ -f "$STEAMVR_LOGS/vrserver.txt" ] && [ "$STEAMVR_LOGS/vrserver.txt" -nt "$SESSION_MARK" ]; then
                 grep -i 'steam2quest' "$STEAMVR_LOGS/vrserver.txt" | tail -n 8 | sed 's/^/[vrserver.txt] /'
@@ -804,12 +823,14 @@ start_steamvr() {
         explain_status "$?" vrcmd
         if ! running vrserver; then
             log "SteamVR: vrserver stopped (see files/logs/steamvr)"
+            progress steamvr failed
             show_steamvr_logs 25
             return 1
         fi
         sleep 2
     done
     log "SteamVR: vrserver runs, but vrcmd could not attach to it"
+    progress steamvr failed
     show_steamvr_logs 25
     return 1
 }
@@ -843,6 +864,8 @@ if [ "${S2Q_SKIP_STEAMVR:-0}" != 1 ] && [ -n "$STEAMVR" ]; then
         probe_vrserver
         watch_compositor &
     fi
+elif [ "$TEST_PICTURE" = 0 ]; then
+    if [ "${S2Q_SKIP_STEAMVR:-0}" = 1 ]; then progress steamvr skipped; else progress steamvr failed; fi
 fi
 
 # As the Frame's gamescope-session runs it.
@@ -851,10 +874,12 @@ GAMESCOPE=(gamescope --allow-deferred-backend --backend openvr)
 if [ "$TEST_PICTURE" = 1 ]; then
     if [ -x "$S2Q/bin/s2q-bridge-probe" ]; then
         log "showing the test picture in place of SteamVR and Steam (S2Q_TEST_PICTURE=1)"
+        progress picture ok
         # S2Q_TEST_PICTURE_SECONDS: how long (0, the default: until the session stops).
         session=("$S2Q/bin/s2q-bridge-probe" --socket "$BRIDGE" --picture "${S2Q_TEST_PICTURE_SECONDS:-0}")
     else
         log "can't show the test picture: no $S2Q/bin/s2q-bridge-probe"
+        progress picture failed
         session=()
     fi
 elif [ -n "${S2Q_SESSION_CMD:-}" ]; then

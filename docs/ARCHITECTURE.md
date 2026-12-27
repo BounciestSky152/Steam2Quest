@@ -237,9 +237,10 @@ whose views are posed at the **frame's** head pose composed with the eye
 offsets, not the current one. The Quest compositor's timewarp then corrects
 for head motion since SteamVR rendered. When no new frame has arrived it
 resubmits the last one. Before the first frame it shows a status panel
-instead: the session's state and the newest lines of its log, which
-`ImmersiveActivity.drawStatus` draws about once a second, on a head-locked
-quad layer 1.5 m ahead.
+instead: the session's state, a line of steps from the bridge to SteamVR's
+frames (each done, failed or not reached yet, from the session's
+`progress.txt`), and the newest lines of its log. `ImmersiveActivity.drawStatus`
+draws it about once a second, on a head-locked quad layer 1.5 m ahead.
 
 **Cost.** At the Quest 3's recommended size, about 2 × 1680 × 1760 RGBA, a
 frame is about 23 MB. 90 Hz through a CPU copy and a texture upload is about

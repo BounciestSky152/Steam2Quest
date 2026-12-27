@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.os.Bundle
 import android.util.Log
 import io.github.steam2quest.core.LogTail
+import io.github.steam2quest.core.SessionProgress
 import java.nio.ByteBuffer
 
 /**
@@ -34,6 +35,11 @@ class ImmersiveActivity : NativeActivity() {
         textSize = 24f
     }
     private val rulePaint = Paint().apply { color = Color.rgb(0x2c, 0x33, 0x40) }
+    private val stepPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 24f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 3f }
     private val logPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(0xd8, 0xde, 0xe9)
         textSize = 21f
@@ -83,6 +89,7 @@ class ImmersiveActivity : NativeActivity() {
                     y += framesPaint.descent()
                 }
             }
+            y = drawProgress(c, steps(steamvr), margin, y + 14f, right)
             y += 18f
             c.drawRect(margin, y, right, y + 2f, rulePaint)
             y += 18f
@@ -100,6 +107,62 @@ class ImmersiveActivity : NativeActivity() {
         } catch (e: Exception) {
             Log.w(S2q.TAG, "status panel: $e")
         }
+    }
+
+    /** How far the session got, from its progress file and [steamvr]. */
+    private fun steps(steamvr: Int): List<SessionProgress.Step> {
+        val frames = when (steamvr) {
+            STEAMVR_SHOWING -> SessionProgress.State.DONE
+            STEAMVR_STALLED -> SessionProgress.State.FAILED
+            else -> SessionProgress.State.WAITING
+        }
+        return SessionProgress.read(S2q.layout(this).logs.resolve(SessionProgress.FILE_NAME), frames)
+    }
+
+    /**
+     * One row of steps from (x, y): a dot and a name each, green when done,
+     * red when failed, grey (an open dot) when not reached yet. Returns the
+     * row's bottom.
+     */
+    private fun drawProgress(c: Canvas, steps: List<SessionProgress.Step>, x0: Float, y0: Float, right: Float): Float {
+        val r = 8f
+        var x = x0
+        var y = y0 - stepPaint.ascent()
+        for (step in steps) {
+            val label = getString(stepName(step.id))
+            val w = 2 * r + 10f + stepPaint.measureText(label)
+            if (x > x0 && x + w > right) {  // no room left: the next row
+                x = x0
+                y += stepPaint.fontSpacing
+            }
+            val color = when (step.state) {
+                SessionProgress.State.DONE -> Color.rgb(0x8f, 0xd1, 0x9e)
+                SessionProgress.State.FAILED -> Color.rgb(0xe8, 0x7a, 0x7a)
+                SessionProgress.State.SKIPPED -> Color.rgb(0x4a, 0x52, 0x60)
+                SessionProgress.State.WAITING -> Color.rgb(0x8a, 0x93, 0xa5)
+            }
+            dotPaint.color = color
+            dotPaint.style = if (step.state == SessionProgress.State.DONE || step.state == SessionProgress.State.FAILED) {
+                Paint.Style.FILL
+            } else {
+                Paint.Style.STROKE
+            }
+            c.drawCircle(x + r, y - stepPaint.textSize * 0.35f, r, dotPaint)
+            stepPaint.color = color
+            c.drawText(label, x + 2 * r + 10f, y, stepPaint)
+            x += w + 30f
+        }
+        return y + stepPaint.descent()
+    }
+
+    private fun stepName(id: String): Int = when (id) {
+        "bridge" -> R.string.step_bridge
+        "steamvr" -> R.string.step_steamvr
+        "driver" -> R.string.step_driver
+        "compositor" -> R.string.step_compositor
+        "layer" -> R.string.step_layer
+        "picture" -> R.string.step_picture
+        else -> R.string.step_frames
     }
 
     private fun note(steamvr: Int): String {
