@@ -50,69 +50,19 @@ class ProotIntegrationTest {
 
     @Test
     fun sessionRunsInsideTheGuest() {
-        // nativeLibraryDir as Android lays it out.
-        val native = Files.createDirectories(tmp.resolve("native"))
-        Files.createSymbolicLink(native.resolve("libproot.so"), Paths.get(prootDir!!, "proot"))
-        Files.createSymbolicLink(native.resolve("libproot-loader.so"), Paths.get(prootDir, "loader"))
-        val layout = RuntimeLayout(tmp.resolve("files"), native, tmp.resolve("cache"))
-        assertTrue(layout.hasProot)
-
-        // The installed runtime, plus a health check that must never run.
-        run("cp", "-a", "$rootfsDir/.", Files.createDirectories(layout.rootfs).toString())
-        val healthCheck = layout.rootfs.resolve("usr/bin/steam-health-check")
-        Files.write(healthCheck, "#!/bin/sh\necho DANGER-health-check-ran\nexit 3\n".toByteArray())
-        healthCheck.toFile().setExecutable(true)
-
-        layout.prepareGuestDirs()
-        layout.writeResolvConf(listOf("192.0.2.53"))
-
-        // What GuestAssets copies from the APK.
-        val assets = Paths.get("../app/src/main/assets/guest").toAbsolutePath().normalize()
-        run("cp", "-a", "$assets/session", layout.overlay.toString())
-        Files.createDirectories(layout.overlay.resolve("bin"))
-        Files.copy(Paths.get(toolsDir!!, "s2q-bridge-probe"), layout.overlay.resolve("bin/s2q-bridge-probe"))
-        layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
-        // The stand-in display, built for the host.
-        Files.createDirectories(layout.overlay.resolve("layer/bin"))
-        Files.copy(Paths.get(layerDir!!, "libs2q_drm.so"), layout.overlay.resolve("layer/libs2q_drm.so"))
-        Files.copy(Paths.get(layerDir, "bin/s2q-drm-probe"), layout.overlay.resolve("layer/bin/s2q-drm-probe"))
-        layout.overlay.resolve("layer/bin/s2q-drm-probe").toFile().setExecutable(true)
-
+        val layout = installGuest()
         val selftest = layout.overlay.resolve("session/selftest")
         Files.write(selftest, SELFTEST.toByteArray())
         selftest.toFile().setExecutable(true)
-        val conf = Files.createDirectories(layout.home.resolve(".config/steam2quest")).resolve("session.conf")
-        Files.write(conf, ("S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\n" +
-            "S2Q_PROBE_DELAY=1\n").toByteArray())
-
-        // The immersive view's side of the bridge, with a display unlike the
-        // stand-in display's defaults (3360x1760 at 90 Hz).
-        sim = ProcessBuilder(Paths.get(toolsDir, "s2q-bridge-sim").toString(),
-            "--socket", layout.bridgeSocket.toString(), "--seconds", "90", "--eye", "1200x1000", "--rate", "72")
-            .redirectErrorStream(true).redirectOutput(tmp.resolve("sim.log").toFile()).start()
-        waitFor { Files.exists(layout.bridgeSocket) }
-
-        val launch = ProotCommand.build(layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"))
-        val pb = ProcessBuilder(launch.argv).directory(layout.base.toFile()).redirectErrorStream(true)
-        pb.environment().putAll(launch.env)
-        pb.environment()["S2Q_TEST_LEAK"] = "host-only"   // must not reach the guest
-        val guest = pb.start()
-        val output = StringBuilder()
-        val reader = Thread { guest.inputStream.bufferedReader().forEachLine { output.appendLine(it) } }
-        reader.start()
-        if (!guest.waitFor(120, TimeUnit.SECONDS)) {
-            guest.destroyForcibly()
-            fail("guest session did not finish:\n$output")
-        }
-        reader.join(5000)
-        val log = output.toString()
-        println(log)
+        writeConf(layout, "S2Q_BRIDGE_WAIT=20\nS2Q_SESSION_CMD=/opt/steam2quest/session/selftest\nS2Q_PROBE_DELAY=1\n")
+        startSim(layout)
+        val (log, exit) = runSession(layout)
 
         val checks = Regex("""^CHECK (\w+)=(.*)$""", RegexOption.MULTILINE)
             .findAll(log).associate { it.groupValues[1] to it.groupValues[2].trim() }
         fun check(name: String, expected: String) = assertEquals(expected, checks[name], "CHECK $name\n$log")
 
-        assertEquals(0, guest.exitValue(), log)
+        assertEquals(0, exit, log)
         check("uid", "1000")
         check("gid", "1000")
         check("user", "steamos")
@@ -165,6 +115,106 @@ class ProotIntegrationTest {
         assertTrue(Regex("""opened /dev/dri/card0 as fd \d+ \(master\): headset on connector DSI-1, 2400x1000 at 72\.00 Hz""")
             .containsMatchIn(drmLog), drmLog)
         assertTrue("first WAIT_VBLANK -> ok" in drmLog, drmLog)
+    }
+
+    /** S2Q_TEST_PICTURE=1: the session sends the test picture in place of SteamVR and Steam. */
+    @Test
+    fun testPictureReachesTheHeadset() {
+        val layout = installGuest()
+        writeConf(layout, "S2Q_BRIDGE_WAIT=20\nS2Q_TEST_PICTURE=1\nS2Q_TEST_PICTURE_SECONDS=3\n")
+        startSim(layout)
+        val (log, exit) = runSession(layout)
+
+        assertEquals(0, exit, log)
+        assertTrue("showing the test picture in place of SteamVR and Steam (S2Q_TEST_PICTURE=1)" in log, log)
+        assertTrue("probe: test picture 2400x1000" in log, log)
+        assertTrue("probe: test picture: first frame sent" in log, log)
+        val sent = Regex("""probe: test picture: (\d+) frames sent in all""").find(log)?.groupValues?.get(1)?.toInt()
+        assertTrue(sent != null && sent >= 30, "frames sent: $sent\n$log")  // 3 s at about 30 a second
+        assertTrue("starting SteamVR" !in log, log)
+        // The immersive view's side received them.
+        val received = stopSim()
+        assertTrue(received >= 30, "the simulator received $received frames")
+    }
+
+    /** The installed runtime and what GuestAssets copies from the APK, laid out as the app lays them out. */
+    private fun installGuest(): RuntimeLayout {
+        // nativeLibraryDir as Android lays it out.
+        val native = Files.createDirectories(tmp.resolve("native"))
+        Files.createSymbolicLink(native.resolve("libproot.so"), Paths.get(prootDir!!, "proot"))
+        Files.createSymbolicLink(native.resolve("libproot-loader.so"), Paths.get(prootDir, "loader"))
+        val layout = RuntimeLayout(tmp.resolve("files"), native, tmp.resolve("cache"))
+        assertTrue(layout.hasProot)
+
+        // The installed runtime, plus a health check that must never run.
+        run("cp", "-a", "$rootfsDir/.", Files.createDirectories(layout.rootfs).toString())
+        val healthCheck = layout.rootfs.resolve("usr/bin/steam-health-check")
+        Files.write(healthCheck, "#!/bin/sh\necho DANGER-health-check-ran\nexit 3\n".toByteArray())
+        healthCheck.toFile().setExecutable(true)
+
+        layout.prepareGuestDirs()
+        layout.writeResolvConf(listOf("192.0.2.53"))
+
+        // What GuestAssets copies from the APK.
+        val assets = Paths.get("../app/src/main/assets/guest").toAbsolutePath().normalize()
+        run("cp", "-a", "$assets/session", layout.overlay.toString())
+        Files.createDirectories(layout.overlay.resolve("bin"))
+        Files.copy(Paths.get(toolsDir!!, "s2q-bridge-probe"), layout.overlay.resolve("bin/s2q-bridge-probe"))
+        layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
+        // The stand-in display, built for the host.
+        Files.createDirectories(layout.overlay.resolve("layer/bin"))
+        Files.copy(Paths.get(layerDir!!, "libs2q_drm.so"), layout.overlay.resolve("layer/libs2q_drm.so"))
+        Files.copy(Paths.get(layerDir, "bin/s2q-drm-probe"), layout.overlay.resolve("layer/bin/s2q-drm-probe"))
+        layout.overlay.resolve("layer/bin/s2q-drm-probe").toFile().setExecutable(true)
+        return layout
+    }
+
+    private fun writeConf(layout: RuntimeLayout, text: String) {
+        val conf = Files.createDirectories(layout.home.resolve(".config/steam2quest")).resolve("session.conf")
+        Files.write(conf, text.toByteArray())
+    }
+
+    /**
+     * The immersive view's side of the bridge, with a display unlike the
+     * stand-in display's defaults (3360x1760 at 90 Hz).
+     */
+    private fun startSim(layout: RuntimeLayout) {
+        sim = ProcessBuilder(Paths.get(toolsDir!!, "s2q-bridge-sim").toString(),
+            "--socket", layout.bridgeSocket.toString(), "--seconds", "90", "--eye", "1200x1000", "--rate", "72")
+            .redirectErrorStream(true).redirectOutput(tmp.resolve("sim.log").toFile()).start()
+        waitFor { Files.exists(layout.bridgeSocket) }
+    }
+
+    /** Stops the simulator; returns how many frames it received. */
+    private fun stopSim(): Int {
+        val p = sim ?: fail("the simulator is not running")
+        p.destroy()  // SIGTERM: it says what it received, then exits
+        assertTrue(p.waitFor(10, TimeUnit.SECONDS), "the simulator did not stop")
+        sim = null
+        val log = Files.readString(tmp.resolve("sim.log"))
+        println("===== sim.log\n$log")
+        return Regex("""stopping after (\d+) frames received""").find(log)?.groupValues?.get(1)?.toInt()
+            ?: fail("the simulator did not say how many frames it received:\n$log")
+    }
+
+    /** Runs the session script as the app launches it; returns its output and exit status. */
+    private fun runSession(layout: RuntimeLayout): Pair<String, Int> {
+        val launch = ProotCommand.build(layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"))
+        val pb = ProcessBuilder(launch.argv).directory(layout.base.toFile()).redirectErrorStream(true)
+        pb.environment().putAll(launch.env)
+        pb.environment()["S2Q_TEST_LEAK"] = "host-only"   // must not reach the guest
+        val guest = pb.start()
+        val output = StringBuilder()
+        val reader = Thread { guest.inputStream.bufferedReader().forEachLine { output.appendLine(it) } }
+        reader.start()
+        if (!guest.waitFor(120, TimeUnit.SECONDS)) {
+            guest.destroyForcibly()
+            fail("guest session did not finish:\n$output")
+        }
+        reader.join(5000)
+        val log = output.toString()
+        println(log)
+        return log to guest.exitValue()
     }
 
     private fun run(vararg cmd: String) {

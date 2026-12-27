@@ -67,7 +67,10 @@ Each milestone ends with something that can be checked on a headset.
 - [ ] Copy frames off the compositor's thread: a present waits for the GPU
       and copies the frame before it returns, which a real display's present
       doesn't.
-- [ ] Check sRGB handling and eye order in a test scene.
+- [ ] Check sRGB handling and eye order in a test scene. The test picture
+      (`S2Q_TEST_PICTURE=1`, see BUILDING.md) shows eye order, orientation,
+      colour order, aspect and a grey ramp through the bridge without
+      SteamVR; SteamVR's own scene still needs a look.
 - [ ] The SteamVR dashboard and Steam library are visible and usable.
 
 ## M5: Performance

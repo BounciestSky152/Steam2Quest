@@ -39,4 +39,9 @@ if(S2Q_BRIDGE_TOOLS AND NOT ANDROID)
   target_link_libraries(test_bridge PRIVATE s2q_bridge)
   enable_testing()
   add_test(NAME bridge COMMAND test_bridge)
+  # The probe's test picture, sent to the simulator.
+  add_test(NAME bridge_picture
+           COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/picture_test.sh
+                   $<TARGET_FILE:s2q-bridge-sim> $<TARGET_FILE:s2q-bridge-probe>)
+  set_tests_properties(bridge_picture PROPERTIES TIMEOUT 60)
 endif()

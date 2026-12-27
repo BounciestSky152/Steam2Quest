@@ -14,6 +14,7 @@
 #   S2Q_DISPLAY_MODE=window     (SteamVR extended mode; default direct)
 #   S2Q_DRM=0                   (no stand-in display for vrcompositor)
 #   S2Q_DRM_PRELOAD=global      (preload it through /etc/ld.so.preload too)
+#   S2Q_TEST_PICTURE=1          (a test picture on the headset instead of SteamVR and Steam)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -62,6 +63,13 @@ fi
 # S2Q_DRM_*) in SteamVR's processes, so every setting goes into the
 # environment, not only into this script.
 for v in $(compgen -v S2Q_); do export "$v"; done
+# The test picture (docs/BUILDING.md) checks the way to the headset's display
+# on its own: no SteamVR, no Steam.
+TEST_PICTURE=0
+if [ "${S2Q_TEST_PICTURE:-0}" = 1 ]; then
+    TEST_PICTURE=1
+    S2Q_SKIP_STEAMVR=1
+fi
 
 # ----------------------------------------------------------------------- GPU
 # Horizon OS exposes the Adreno GPU through KGSL, not the msm DRM driver the
@@ -411,7 +419,8 @@ install_steam() {
 }
 
 STEAM_DIR=$(find_steam) || STEAM_DIR=""
-if [ -z "$STEAM_DIR" ] && [ -f "$STEAM_TARBALL" ] && [ ! -e "$STEAM_ROOT/.install-complete" ]; then
+if [ "$TEST_PICTURE" = 0 ] && [ -z "$STEAM_DIR" ] && [ -f "$STEAM_TARBALL" ] &&
+    [ ! -e "$STEAM_ROOT/.install-complete" ]; then
     install_steam && { STEAM_DIR=$(find_steam) || STEAM_DIR=""; }
 fi
 if [ -n "$STEAM_DIR" ]; then
@@ -790,7 +799,16 @@ fi
 # As the Frame's gamescope-session runs it.
 GAMESCOPE=(gamescope --allow-deferred-backend --backend openvr)
 
-if [ -n "${S2Q_SESSION_CMD:-}" ]; then
+if [ "$TEST_PICTURE" = 1 ]; then
+    if [ -x "$S2Q/bin/s2q-bridge-probe" ]; then
+        log "showing the test picture in place of SteamVR and Steam (S2Q_TEST_PICTURE=1)"
+        # S2Q_TEST_PICTURE_SECONDS: how long (0, the default: until the session stops).
+        session=("$S2Q/bin/s2q-bridge-probe" --socket "$BRIDGE" --picture "${S2Q_TEST_PICTURE_SECONDS:-0}")
+    else
+        log "can't show the test picture: no $S2Q/bin/s2q-bridge-probe"
+        session=()
+    fi
+elif [ -n "${S2Q_SESSION_CMD:-}" ]; then
     session=(bash -c "$S2Q_SESSION_CMD")
 elif [ -n "$STEAM_DIR" ] && command -v gamescope >/dev/null; then
     # steam.service's Environment= lines, for Steam (gamescope passes them on).
@@ -827,12 +845,12 @@ if [ "${#session[@]}" -gt 0 ]; then
     explain_status "$status" "the session command"
     # Why the view may have stayed empty: the compositor's and server's last
     # words, and what the capture layer saw.
-    show_steamvr_logs 15 vrserver.txt vrcompositor.txt
+    [ "$TEST_PICTURE" = 1 ] || show_steamvr_logs 15 vrserver.txt vrcompositor.txt
     if [ -n "${S2Q_CAPTURE_LOG:-}" ] && [ "$S2Q_CAPTURE_LOG" -nt "$SESSION_MARK" ]; then
         show_tail "$S2Q_CAPTURE_LOG" 15
     fi
     [ -z "$DRM_PRELOAD" ] || show_tail "$S2Q_DRM_LOG" 15
 else
-    log "nothing to start (no steam binary found); idling so the log stays readable"
+    [ "$TEST_PICTURE" = 1 ] || log "nothing to start (no steam binary found); idling so the log stays readable"
     while sleep 3600; do :; done
 fi

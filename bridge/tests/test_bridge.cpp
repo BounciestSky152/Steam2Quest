@@ -18,6 +18,7 @@
 #include "s2q/bridge_client.hpp"
 #include "s2q/bridge_server.hpp"
 #include "s2q/frame_stats.hpp"
+#include "../tools/test_picture.hpp"
 
 static int g_failures = 0;
 
@@ -363,6 +364,71 @@ void TestFrameStats() {
     CHECK(p.done == 0 && p.missed == 0 && p.age_ms == -1 && p.busy_max_ms == 0 && p.Rate() == 0);
 }
 
+void TestTestPicture() {
+    namespace tp = s2q::test_picture;
+    const uint32_t w = 400, h = 200, stride = w * 4 + 12;  // with padding after each row
+    std::vector<uint8_t> px(static_cast<size_t>(stride) * h, 0xAB);
+    tp::Draw(px.data(), w, h, stride);
+    auto at = [&](int64_t x, int64_t y) { return &px[static_cast<size_t>(y) * stride + 4 * static_cast<size_t>(x)]; };
+    auto is = [&](int64_t x, int64_t y, tp::Rgb c) {
+        const uint8_t *p = at(x, y);
+        return p[0] == c.r && p[1] == c.g && p[2] == c.b && p[3] == 255;
+    };
+    // Every pixel is drawn, opaque; the padding is left alone.
+    bool opaque = true, padding = true;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) opaque &= at(x, y)[3] == 255;
+        for (uint32_t b = w * 4; b < stride; b++) padding &= px[y * stride + b] == 0xAB;
+    }
+    CHECK(opaque);
+    CHECK(padding);
+    for (int e = 0; e < 2; e++) {
+        const tp::EyeLayout l = tp::Eye(e, w, h);
+        CHECK(l.x0 == e * 200 && l.ew == 200 && l.eh == 200);
+        CHECK(is(l.x0 + 3, 3, tp::kBackground));
+        CHECK(is(l.cx(), l.cy(), tp::kWhite));  // the cross
+        const int64_t q = l.square(), sy = l.squares_y() + q / 2;
+        CHECK(is(l.square_x(0) + q / 2, sy, tp::kRed));
+        CHECK(is(l.square_x(1) + q / 2, sy, tp::kGreen));
+        CHECK(is(l.square_x(2) + q / 2, sy, tp::kBlue));
+        // The ramp runs from black to white.
+        const int64_t ry = l.ramp_y() + 1;
+        CHECK(is(l.ramp_x0(), ry, (tp::Rgb{0, 0, 0})));
+        CHECK(is(l.ramp_x1() - 1, ry, (tp::Rgb{255, 255, 255})));
+        const uint8_t mid = at((l.ramp_x0() + l.ramp_x1()) / 2, ry)[0];
+        CHECK(mid > 110 && mid < 145);
+    }
+    // The eyes' names differ: LEFT and RIGHT.
+    const tp::EyeLayout left = tp::Eye(0, w, h);
+    int lit[2] = {}, differ = 0;
+    for (int64_t y = left.name_y(); y < left.name_y() + 7 * left.big(); y++)
+        for (int64_t x = 0; x < 200; x++) {
+            const bool a = is(x, y, tp::kWhite), b = is(x + 200, y, tp::kWhite);
+            lit[0] += a, lit[1] += b, differ += a != b;
+        }
+    CHECK(lit[0] > 0 && lit[1] > 0 && differ > 0);
+    // The counter changes only its own box.
+    std::vector<uint8_t> one = px, two = px;
+    tp::DrawCounter(one.data(), w, h, stride, 1);
+    tp::DrawCounter(two.data(), w, h, stride, 2);
+    int changed = 0, outside = 0;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w * 4; x++) {
+            if (one[y * stride + x] == two[y * stride + x]) continue;
+            changed++;
+            if (static_cast<int64_t>(y) < left.counter_y() - left.small() ||
+                static_cast<int64_t>(y) >= left.counter_y() + 8 * left.small())
+                outside++;
+        }
+    CHECK(changed > 0);
+    CHECK(outside == 0);
+    // Glyphs: digits and capitals drawn, anything else blank.
+    CHECK(tp::Glyph('A')[0] == 0x0E && tp::Glyph('9')[3] == 0x0F);
+    bool blank = true;
+    for (int r = 0; r < 7; r++) blank &= tp::Glyph('a')[r] == 0 && tp::Glyph(' ')[r] == 0;
+    CHECK(blank);
+}
+
 }  // namespace
 
 int main() {
@@ -378,6 +444,7 @@ int main() {
         {"filesystem socket", TestFilesystemSocket},
         {"disconnects", TestDisconnects},
         {"frame stats", TestFrameStats},
+        {"test picture", TestTestPicture},
     };
     for (auto &t : tests) {
         int before = g_failures;

@@ -232,6 +232,33 @@ SteamVR is not in `/opt/steamvr`):
 python3 android/app/src/main/assets/guest/session/s2q-frame-facts /mnt/frame-root -o frame-facts.txt
 ```
 
+## The test picture
+
+The test picture checks the way from the guest to the headset's display on
+its own, without SteamVR: the bridge, the frame copy, and how the immersive
+view places the picture. Turn it on, then stop and start the session:
+
+```bash
+adb shell "run-as io.github.bounciestsky152.steam2quest sh -c 'mkdir -p files/home/.config/steam2quest && echo S2Q_TEST_PICTURE=1 >> files/home/.config/steam2quest/session.conf'"
+```
+
+It stands in the room where your head pointed when it started. What to check,
+one eye closed at a time:
+- The left eye sees `LEFT` and the right eye `RIGHT`, the right way up and not
+  mirrored.
+- The ring around the cross looks round, not oval.
+- The squares under `R`, `G` and `B` are red, green and blue, in that order.
+- The grey ramp below them runs evenly from black to white, without bands
+  or a long black stretch.
+- `FRAME` keeps counting up, about 30 a second.
+
+The session log has `showing the test picture`, and the probe's lines:
+`test picture WxH` (the immersive view's frame size), `first frame sent`,
+then a count every 10 s. The
+app's frame line (`SteamVR frames: … poses … old when shown`) measures the
+way's latency here too. To go back to SteamVR, remove the line from
+`session.conf` (see Session overrides).
+
 ## Reading the session log
 
 After SteamVR starts, the session reads `/proc` to say what SteamVR's
@@ -288,6 +315,8 @@ S2Q_VRSERVER_DIRECT=1            # start vrserver --keepalive itself, not throug
 S2Q_DISPLAY_MODE=window          # SteamVR extended mode (default: direct, see below)
 S2Q_COMPOSITOR_WAIT=90           # seconds to wait for vrcompositor before saying it did not start
 S2Q_PROBE_DELAY=20               # at most this many seconds before reading what vrcompositor loaded
+S2Q_TEST_PICTURE=1               # a test picture on the headset in place of SteamVR and Steam (see below)
+S2Q_TEST_PICTURE_SECONDS=60      # show it this long (default: until the session stops)
 ```
 
 To add an override from your computer (this one starts vrserver directly):
