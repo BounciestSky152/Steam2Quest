@@ -48,6 +48,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "device_features.h"
 #include "present_timeline.h"
 #include "s2q/frame_stats.hpp"
 #include "s2q/bridge_client.hpp"
@@ -183,8 +184,12 @@ struct InstanceData {
     DECL(GetPhysicalDeviceMemoryProperties);
     DECL(GetPhysicalDeviceFormatProperties);
     DECL(EnumerateDeviceExtensionProperties);
+    DECL(GetPhysicalDeviceProperties);
     DECL(GetPhysicalDeviceProperties2);
     DECL(GetPhysicalDeviceProperties2KHR);
+    DECL(GetPhysicalDeviceFeatures);
+    DECL(GetPhysicalDeviceFeatures2);
+    DECL(GetPhysicalDeviceFeatures2KHR);
     DECL(DestroySurfaceKHR);
     DECL(GetPhysicalDeviceSurfaceSupportKHR);
     DECL(GetPhysicalDeviceSurfaceCapabilitiesKHR);
@@ -1982,8 +1987,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info, 
     LOAD_I(GetPhysicalDeviceMemoryProperties);
     LOAD_I(GetPhysicalDeviceFormatProperties);
     LOAD_I(EnumerateDeviceExtensionProperties);
+    LOAD_I(GetPhysicalDeviceProperties);
     LOAD_I(GetPhysicalDeviceProperties2);
     LOAD_I(GetPhysicalDeviceProperties2KHR);
+    LOAD_I(GetPhysicalDeviceFeatures);
+    LOAD_I(GetPhysicalDeviceFeatures2);
+    LOAD_I(GetPhysicalDeviceFeatures2KHR);
     LOAD_I(DestroySurfaceKHR);
     LOAD_I(GetPhysicalDeviceSurfaceSupportKHR);
     LOAD_I(GetPhysicalDeviceSurfaceCapabilitiesKHR);
@@ -2025,6 +2034,109 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocati
     }
     id->DestroyInstance(instance, alloc);
     delete id;
+}
+
+// A feature a vkCreateDevice asked for that the driver doesn't have: the
+// structure it is in, where in it, and its name.
+struct LackedFeature {
+    const void *in;
+    size_t offset;
+    std::string name;
+};
+
+// What the driver lacks of what a vkCreateDevice asked for.
+struct Shortfall {
+    std::vector<std::string> extensions;
+    std::vector<LackedFeature> features;
+    std::vector<std::string> unchecked;  // structures in the chain the layer doesn't know, by sType
+
+    std::string FeatureNames() const {
+        std::string out;
+        for (const LackedFeature &f : features) out += (out.empty() ? "" : ", ") + f.name;
+        return out;
+    }
+    std::string Describe() const {
+        std::string out;
+        auto add = [&out](const char *what, const std::vector<std::string> &names) {
+            if (names.empty()) return;
+            out += out.empty() ? "" : "; ";
+            out += what;
+            for (size_t i = 0; i < names.size(); i++) out += (i ? ", " : "") + names[i];
+        };
+        add("extensions it lacks: ", extensions);
+        if (!features.empty()) out += (out.empty() ? "features it lacks: " : "; features it lacks: ") + FeatureNames();
+        add("structures the layer doesn't check: sType ", unchecked);
+        return out.empty() ? "the driver has every extension and feature it asked for" : out;
+    }
+};
+
+void CompareFeatures(const void *asked, const void *has, const s2q_features::Field *fields, size_t n,
+                     const std::string &prefix, std::vector<LackedFeature> &out) {
+    for (size_t i = 0; i < n; i++) {
+        VkBool32 a, h;
+        memcpy(&a, static_cast<const char *>(asked) + fields[i].offset, sizeof a);
+        memcpy(&h, static_cast<const char *>(has) + fields[i].offset, sizeof h);
+        if (a && !h) out.push_back({asked, fields[i].offset, prefix + fields[i].name});
+    }
+}
+
+Shortfall FindShortfall(const InstanceData *id, VkPhysicalDevice phys, const VkDeviceCreateInfo &info,
+                        const std::vector<VkExtensionProperties> &driver_exts) {
+    Shortfall s;
+    for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
+        bool has = false;
+        for (const VkExtensionProperties &p : driver_exts) has |= !strcmp(info.ppEnabledExtensionNames[i], p.extensionName);
+        if (!has) s.extensions.push_back(info.ppEnabledExtensionNames[i]);
+    }
+    VkPhysicalDeviceFeatures core{};
+    if (id->GetPhysicalDeviceFeatures) id->GetPhysicalDeviceFeatures(phys, &core);
+    constexpr size_t kCoreCount = sizeof(s2q_features::kCore) / sizeof(s2q_features::kCore[0]);
+    if (info.pEnabledFeatures) CompareFeatures(info.pEnabledFeatures, &core, s2q_features::kCore, kCoreCount, "", s.features);
+    auto features2 = id->GetPhysicalDeviceFeatures2 ? id->GetPhysicalDeviceFeatures2 : id->GetPhysicalDeviceFeatures2KHR;
+    for (auto *p = static_cast<const VkBaseInStructure *>(info.pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            const auto *asked = &reinterpret_cast<const VkPhysicalDeviceFeatures2 *>(p)->features;
+            CompareFeatures(asked, &core, s2q_features::kCore, kCoreCount, "", s.features);
+            continue;
+        }
+        const s2q_features::Struct *known = nullptr;
+        for (const s2q_features::Struct &k : s2q_features::kStructs)
+            if (k.type == p->sType) known = &k;
+        if (!known || !features2) {
+            s.unchecked.push_back(std::to_string(p->sType));
+            continue;
+        }
+        // What the driver has of this structure's features. A driver leaves
+        // a structure it doesn't know as it is: none of them.
+        std::vector<unsigned char> has(known->size);
+        auto *out = reinterpret_cast<VkBaseOutStructure *>(has.data());
+        out->sType = p->sType;
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, out, {}};
+        features2(phys, &query);
+        CompareFeatures(p, has.data(), known->fields, known->count, std::string(known->name) + ".", s.features);
+    }
+    return s;
+}
+
+// The device a vkCreateDevice made: the GPU, its driver and Vulkan version.
+std::string DeviceDescription(const InstanceData *id, VkPhysicalDevice phys) {
+    if (!id->GetPhysicalDeviceProperties) return "?";
+    VkPhysicalDeviceProperties p{};
+    id->GetPhysicalDeviceProperties(phys, &p);
+    char version[48];
+    snprintf(version, sizeof version, ", Vulkan %u.%u.%u", VK_API_VERSION_MAJOR(p.apiVersion),
+             VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
+    std::string out = std::string(p.deviceName, strnlen(p.deviceName, sizeof p.deviceName)) + version;
+    auto props2 = id->GetPhysicalDeviceProperties2 ? id->GetPhysicalDeviceProperties2 : id->GetPhysicalDeviceProperties2KHR;
+    if (props2 && p.apiVersion >= VK_API_VERSION_1_2) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver, {}};
+        props2(phys, &q);
+        if (driver.driverName[0]) out += ", " + std::string(driver.driverName, strnlen(driver.driverName, sizeof driver.driverName));
+        if (driver.driverInfo[0]) out += " " + std::string(driver.driverInfo, strnlen(driver.driverInfo, sizeof driver.driverInfo));
+    }
+    return out;
 }
 
 // The global priorities (VK_KHR_global_priority) above normal that the
@@ -2077,10 +2189,39 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
     VkDeviceCreateInfo ci = *info;
     ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
     ci.ppEnabledExtensionNames = exts.data();
+    // A copy: the layer may clear features in it (see below).
+    VkPhysicalDeviceFeatures core_features{};
+    if (info->pEnabledFeatures) {
+        core_features = *info->pEnabledFeatures;
+        ci.pEnabledFeatures = &core_features;
+    }
 
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(id->instance, "vkCreateDevice"));
     VkLayerDeviceLink *const below = link->u.pLayerInfo;
     VkResult r = create(phys, &ci, alloc, device);
+    // The features the layer cleared in the caller's structures, and their
+    // values before, put back before it returns.
+    std::vector<std::pair<VkBool32 *, VkBool32>> cleared;
+    if (id->active && r == VK_ERROR_FEATURE_NOT_PRESENT) {
+        // The Frame's GPU and driver have features this one may not. Ask
+        // again without the ones it lacks: the compositor may not use them.
+        const Shortfall lacks = FindShortfall(id, phys, ci, driver_exts);
+        if (!lacks.features.empty()) {
+            for (const LackedFeature &f : lacks.features) {
+                auto *field = reinterpret_cast<VkBool32 *>(const_cast<char *>(static_cast<const char *>(f.in)) + f.offset);
+                cleared.emplace_back(field, *field);
+                *field = VK_FALSE;
+            }
+            link->u.pLayerInfo = below;  // the layers below moved it along
+            const VkResult first = r;
+            r = create(phys, &ci, alloc, device);
+            char again[64];
+            if (r == VK_SUCCESS) snprintf(again, sizeof again, "created");
+            else snprintf(again, sizeof again, "failed too (%d)", r);
+            Log("vkCreateDevice failed (%d): the driver lacks features %s asked for: %s; asked again without them: %s",
+                first, program_invocation_short_name, lacks.FeatureNames().c_str(), again);
+        }
+    }
     if (id->active && (r == VK_ERROR_NOT_PERMITTED_KHR || r == VK_ERROR_INITIALIZATION_FAILED)) {
         // On the Frame the compositor may have the privilege a high-priority
         // GPU queue needs; here it has not. Ask for a normal one instead (the
@@ -2100,7 +2241,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
                 r == VK_SUCCESS ? "created" : "failed too");
         }
     }
-    if (r != VK_SUCCESS) return r;
+    for (auto c = cleared.rbegin(); c != cleared.rend(); ++c) *c->first = c->second;
+    if (r != VK_SUCCESS) {
+        if (id->active)
+            Log("vkCreateDevice failed (%d) in %s on %s: %s", r, program_invocation_short_name,
+                DeviceDescription(id, phys).c_str(), FindShortfall(id, phys, ci, driver_exts).Describe().c_str());
+        return r;
+    }
+    if (id->active) {
+        std::string names;
+        for (const char *e : exts) names += (names.empty() ? "" : ", ") + std::string(e);
+        Log("device created on %s; extensions: %s", DeviceDescription(id, phys).c_str(), names.empty() ? "none" : names.c_str());
+    }
 
     auto *d = new DeviceData;
     d->device = *device;

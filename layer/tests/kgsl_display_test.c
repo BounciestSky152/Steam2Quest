@@ -11,6 +11,10 @@
 //                                     extensions on, and the driver refuses
 //   kgsl_display_test without-layer   no layer: the driver refuses, as Turnip
 //                                     does (so the first test means something)
+//   kgsl_display_test device          the layer active, a device that asks for
+//                                     features the driver lacks: it names them
+//                                     in its log, asks again without them, and
+//                                     leaves the caller's structures as they were
 //
 // Exits 0 when what it sees is right. $S2Q_TEST_ICD_LOG is the driver's log.
 //
@@ -69,12 +73,126 @@ static int lists(const char *list, const char *ext) {
     return 0;
 }
 
+// Whether the file at $`var` has `text`.
+static int file_has(const char *var, const char *text) {
+    const char *path = getenv(var);
+    FILE *f = path ? fopen(path, "r") : NULL;
+    if (!f) return 0;
+    static char buf[1 << 16];
+    const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = 0;
+    fclose(f);
+    return strstr(buf, text) != NULL;
+}
+
+// A device that asks for features the driver lacks, through a features
+// chain (features2) or pEnabledFeatures.
+static int device_test(VkPhysicalDevice gpu, int features2) {
+    VkPhysicalDeviceRobustness2FeaturesEXT rob = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+        .robustBufferAccess2 = VK_TRUE,
+        .robustImageAccess2 = VK_TRUE,
+    };
+    VkPhysicalDeviceVulkan12Features v12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &rob,
+        .timelineSemaphore = VK_TRUE,
+        .bufferDeviceAddress = VK_TRUE,
+        .bufferDeviceAddressCaptureReplay = VK_TRUE,
+    };
+    VkPhysicalDeviceFeatures2 f2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &v12,
+        .features = {.samplerAnisotropy = VK_TRUE, .shaderFloat64 = VK_TRUE},
+    };
+    // Read-only: the layer must not write to the caller's pEnabledFeatures.
+    static const VkPhysicalDeviceFeatures kAsked = {.samplerAnisotropy = VK_TRUE, .shaderFloat64 = VK_TRUE};
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo queue = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    const char *exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
+    const VkDeviceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = features2 ? &f2 : NULL,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue,
+        .enabledExtensionCount = features2 ? 2 : 1,
+        .ppEnabledExtensionNames = exts,
+        .pEnabledFeatures = features2 ? NULL : &kAsked,
+    };
+    const char *how = features2 ? "through a features chain" : "through pEnabledFeatures";
+    VkDevice device;
+    const VkResult r = vkCreateDevice(gpu, &info, NULL, &device);
+    // The driver makes no device even without them.
+    CHECK(r == VK_ERROR_INITIALIZATION_FAILED, "%s: vkCreateDevice: %d (expected the driver's -3)", how, r);
+    const said first = driver_said(features2 ? "device 1" : "device 3");
+    const said second = driver_said(features2 ? "device 2" : "device 4");
+    printf("%s, the driver said: %s; then: %s\n", how, first.text, second.text);
+    CHECK(!strncmp(first.text, "refused", 7), "%s: the driver didn't refuse the first time", how);
+    CHECK(!strcmp(second.text, "features ok"), "%s: the layer didn't ask again without the features", how);
+    if (features2) {
+        CHECK(f2.features.shaderFloat64 && f2.features.samplerAnisotropy && v12.bufferDeviceAddressCaptureReplay &&
+                  v12.timelineSemaphore && rob.robustImageAccess2 && rob.robustBufferAccess2,
+              "the layer didn't put back the features it cleared");
+        CHECK(file_has("S2Q_CAPTURE_LOG",
+                       "the driver lacks features kgsl_display_test asked for: shaderFloat64, "
+                       "Vulkan12Features.bufferDeviceAddressCaptureReplay, Robustness2FeaturesEXT.robustImageAccess2; "
+                       "asked again without them: failed too (-3)"),
+              "the capture log doesn't name the features the driver lacks");
+        CHECK(file_has("S2Q_CAPTURE_LOG",
+                       "vkCreateDevice failed (-3) in kgsl_display_test on Stand-in for Turnip on KGSL, Vulkan 1.3.0: "
+                       "features it lacks: shaderFloat64, Vulkan12Features.bufferDeviceAddressCaptureReplay, "
+                       "Robustness2FeaturesEXT.robustImageAccess2"),
+              "the capture log doesn't say why the device failed");
+    } else {
+        CHECK(kAsked.shaderFloat64, "pEnabledFeatures changed");
+        CHECK(file_has("S2Q_CAPTURE_LOG", "the driver lacks features kgsl_display_test asked for: shaderFloat64; asked again"),
+              "the capture log doesn't name shaderFloat64");
+    }
+    return g_failed;
+}
+
 int main(int argc, char **argv) {
     const char *how = argc > 1 ? argv[1] : "";
+    if (!strcmp(how, "device")) {
+        const char *log = getenv("S2Q_TEST_ICD_LOG"), *capture = getenv("S2Q_CAPTURE_LOG");
+        if (!log || !capture) {
+            fprintf(stderr, "S2Q_TEST_ICD_LOG or S2Q_CAPTURE_LOG is not set (run this test through ctest)\n");
+            return 2;
+        }
+        unlink(log);
+        unlink(capture);
+        const VkApplicationInfo app = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "kgsl_display_test",
+            .apiVersion = VK_API_VERSION_1_2,
+        };
+        const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+        VkInstance instance;
+        VkResult r = vkCreateInstance(&ci, NULL, &instance);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "FAIL: vkCreateInstance: %d\n", r);
+            return 1;
+        }
+        uint32_t count = 1;
+        VkPhysicalDevice gpu = VK_NULL_HANDLE;
+        r = vkEnumeratePhysicalDevices(instance, &count, &gpu);
+        CHECK(r == VK_SUCCESS && count == 1, "no GPU (%d, %u)", r, count);
+        if (!g_failed) {
+            device_test(gpu, 1);
+            device_test(gpu, 0);
+        }
+        vkDestroyInstance(instance, NULL);
+        if (!g_failed) printf("ok: the layer named what the driver lacks, asked again without it, and put it back\n");
+        return g_failed;
+    }
     const int with_layer = !strcmp(how, "with-layer");
     const int on_kgsl = !strcmp(how, "elsewhere-on-kgsl");
     if (!with_layer && !on_kgsl && strcmp(how, "elsewhere") && strcmp(how, "without-layer")) {
-        fprintf(stderr, "usage: kgsl_display_test with-layer|elsewhere-on-kgsl|elsewhere|without-layer\n");
+        fprintf(stderr, "usage: kgsl_display_test with-layer|elsewhere-on-kgsl|elsewhere|without-layer|device\n");
         return 2;
     }
     const char *log = getenv("S2Q_TEST_ICD_LOG");

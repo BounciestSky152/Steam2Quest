@@ -198,6 +198,10 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
   add_test(NAME kgsl_display_elsewhere COMMAND kgsl_display_test elsewhere)
   set_tests_properties(kgsl_display_elsewhere PROPERTIES TIMEOUT 60 ENVIRONMENT
     "${S2Q_KGSL_ENV};S2Q_CAPTURE=1;S2Q_CAPTURE_PROCESS=vrcompositor;S2Q_KGSL_DEVICE=${CMAKE_BINARY_DIR}/kgsl-icd/no-such-device;S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/elsewhere.log")
+  # A device that asks for features the driver lacks.
+  add_test(NAME kgsl_device_features COMMAND kgsl_display_test device)
+  set_tests_properties(kgsl_device_features PROPERTIES TIMEOUT 60 ENVIRONMENT
+    "${S2Q_KGSL_ENV};S2Q_CAPTURE=1;S2Q_CAPTURE_PROCESS=kgsl_display_test;S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/device.log;S2Q_CAPTURE_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/device-capture.log")
   add_test(NAME kgsl_display_without_layer COMMAND kgsl_display_test without-layer)
   set_tests_properties(kgsl_display_without_layer PROPERTIES TIMEOUT 60 ENVIRONMENT
     "${S2Q_KGSL_ENV};S2Q_TEST_ICD_LOG=${CMAKE_BINARY_DIR}/kgsl-icd/without-layer.log")

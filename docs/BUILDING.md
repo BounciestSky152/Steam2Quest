@@ -379,6 +379,7 @@ S2Q_ENV_CHECK=0                  # don't check what works in the guest at the st
 S2Q_PROOT_SYSVIPC=0              # PRoot doesn't emulate System V IPC (see Reading the session log)
 S2Q_PROOT_PROC=0                 # no stand-ins for the /proc files Android hides
 MESA_VK_WSI_DEBUG=               # present windows through DRI3 and dma-bufs (default on KGSL: sw, see below)
+VK_LOADER_DEBUG=                 # no Vulkan loader errors from SteamVR in the session log (default: error)
 ```
 
 The app reads the two `S2Q_PROOT_` lines itself before it starts PRoot, so
@@ -421,6 +422,20 @@ in for VK_KHR_display, …: the driver isn't asked for them`. Turnip on KGSL
 gives no GPU to an instance with `VK_KHR_display`, so up to this build
 vrcompositor found no GPU in direct mode. The stand-in display logs to
 `files/logs/drm.log`. That file starts empty at each session.
+
+Then comes vrcompositor's GPU device:
+
+| Line | What it means |
+|---|---|
+| `device created on Turnip Adreno (TM) 740, Vulkan 1.4.…, turnip Mesa driver Mesa 25.2.8; extensions: …` | vrcompositor has the GPU. The list is what it enabled. |
+| `vkCreateDevice failed (-8): the driver lacks features vrcompositor asked for: shaderFloat64, …; asked again without them: created` | The Frame's GPU or driver has features that Turnip on the Quest's GPU lacks. The layer asked for the device again without them, and the compositor runs if it doesn't use them. If it then fails or crashes, one of these features is a lead. |
+| `vkCreateDevice failed (N) in vrcompositor on …: extensions it lacks: …; features it lacks: …; structures the layer doesn't check: sType …` | No device. The line names what Turnip lacks of what vrcompositor asked for, as far as the layer can tell. The `sType` numbers are structures in the request that the layer doesn't know. |
+
+The Vulkan loader checks the device's extensions before the layer sees the
+request. For a missing one, it writes `[Vulkan Loader] ERROR: … Device
+extension VK_… not supported by selected physical device or enabled layers`
+to SteamVR's output, which the session log shows. The session turns these
+messages on for SteamVR with `VK_LOADER_DEBUG=error`.
 
 The session preloads the stand-in display through the environment
 (`LD_PRELOAD`) of the SteamVR tools it starts. If `vrcompositor environment:`

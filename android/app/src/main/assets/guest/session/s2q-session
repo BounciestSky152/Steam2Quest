@@ -19,6 +19,7 @@
 #   S2Q_CAPTURE_DUMP=1          (vrcompositor's frame as a picture in logs/frames, every 10 s)
 #   S2Q_CRASH=0                 (no crash reporter in SteamVR's processes)
 #   MESA_VK_WSI_DEBUG=          (windows through DRI3 and dma-bufs; on KGSL the default is sw)
+#   VK_LOADER_DEBUG=            (no Vulkan loader errors from SteamVR in the session log)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -781,6 +782,9 @@ steamvr_tool() {
     local select=/usr/share/deckard/select_steamvr.sh tool=$1
     shift
     with_stand_in
+    # The Vulkan loader's errors, such as an extension the GPU driver lacks,
+    # in SteamVR's output (VK_LOADER_DEBUG= in session.conf: none).
+    export VK_LOADER_DEBUG="${VK_LOADER_DEBUG-error}"
     if [ -x "$select" ] && [ "${S2Q_DIRECT_STEAMVR:-0}" != 1 ]; then
         exec "$select" "$tool" "$@"
     fi
