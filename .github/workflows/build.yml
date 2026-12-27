@@ -182,6 +182,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v6
+      - name: Fetch Maven Central's artifacts from Google's mirror of it
+        run: install -D -m 644 .github/gradle/maven-central-mirror.init.gradle.kts ~/.gradle/init.d/maven-central-mirror.init.gradle.kts
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -238,8 +240,8 @@ jobs:
           python3 -m s2q_image bundle --force ../../build/test-rootfs.btrfs -o ../../build/test-bundle.tar.gz
           python3 -m s2q_image manifest ../../build/test-bundle.tar.gz
 
-      # Maven Central sometimes rate-limits (HTTP 429): fetch dependencies with
-      # retries first, so a test step only fails for a real reason.
+      # Fetch dependencies with retries first, so a test step only fails for a
+      # real reason.
       - name: Fetch Gradle dependencies
         working-directory: android
         run: |
@@ -298,6 +300,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v6
+      - name: Fetch Maven Central's artifacts from Google's mirror of it
+        run: install -D -m 644 .github/gradle/maven-central-mirror.init.gradle.kts ~/.gradle/init.d/maven-central-mirror.init.gradle.kts
       - name: Install gawk (for the PRoot build)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gawk
 
