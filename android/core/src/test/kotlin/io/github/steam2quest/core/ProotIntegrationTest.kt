@@ -23,8 +23,9 @@ import kotlin.test.fail
  *   S2Q_TEST_PROOT   directory with `proot` and `loader` (build-proot.sh --host)
  *   S2Q_TEST_ROOTFS  a rootfs from make-test-rootfs.sh --compositor s2q-drm-probe
  *   S2Q_TEST_TOOLS   directory with static `s2q-bridge-sim` and `s2q-bridge-probe`
- *   S2Q_TEST_LAYER   the layer build's output directory, with `libs2q_drm.so`
- *                    and `bin/s2q-drm-probe` for the host
+ *   S2Q_TEST_LAYER   the layer build's output directory, with `libs2q_drm.so`,
+ *                    `libs2q_crash.so`, `bin/s2q-drm-probe` and
+ *                    `bin/s2q-crash-test` for the host
  * Skipped otherwise.
  */
 class ProotIntegrationTest {
@@ -78,6 +79,11 @@ class ProotIntegrationTest {
         check("logs", "ok")
         assertEquals("from-guest", Files.readString(layout.logs.resolve("selftest.txt")).trim())
         check("probe", "0")
+        // The crash reporter under PRoot, which sees every signal first: the
+        // report, and the program still ends on SIGSEGV.
+        check("crash", "139")
+        check("crashlog", "1")
+        assertTrue((checks["crashframes"]?.toIntOrNull() ?: 0) >= 4, "CHECK crashframes\n$log")
         check("done", "yes")
         assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
         // The session script's own bridge check, before the session command.
@@ -105,7 +111,8 @@ class ProotIntegrationTest {
             """vblank every [0-9.]+ ms""").containsMatchIn(log), log)
         // It was preloaded into SteamVR, past the launcher scripts, into the
         // stand-in vrcompositor (s2q-drm-probe, dynamically linked).
-        assertTrue("vrcompositor loaded: capture layer no; Vulkan drivers: none; also: libs2q_drm.so" in log, log)
+        assertTrue("vrcompositor loaded: capture layer no; Vulkan drivers: none; also: libs2q_drm.so libs2q_crash.so" in log, log)
+        assertTrue("crash reporter: on in SteamVR's processes (log: /var/log/steam2quest/crash.log)" in log, log)
         assertTrue(Regex("""vrcompositor environment: .*LD_PRELOAD=/opt/steam2quest/layer/libs2q_drm\.so""")
             .containsMatchIn(log), log)
         // There it was active and gave the compositor the headset's display.
@@ -161,11 +168,13 @@ class ProotIntegrationTest {
         Files.createDirectories(layout.overlay.resolve("bin"))
         Files.copy(Paths.get(toolsDir!!, "s2q-bridge-probe"), layout.overlay.resolve("bin/s2q-bridge-probe"))
         layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
-        // The stand-in display, built for the host.
+        // The stand-in display and the crash reporter, built for the host.
         Files.createDirectories(layout.overlay.resolve("layer/bin"))
-        Files.copy(Paths.get(layerDir!!, "libs2q_drm.so"), layout.overlay.resolve("layer/libs2q_drm.so"))
-        Files.copy(Paths.get(layerDir, "bin/s2q-drm-probe"), layout.overlay.resolve("layer/bin/s2q-drm-probe"))
+        for (f in listOf("libs2q_drm.so", "libs2q_crash.so", "bin/s2q-drm-probe", "bin/s2q-crash-test")) {
+            Files.copy(Paths.get(layerDir!!, f), layout.overlay.resolve("layer/$f"))
+        }
         layout.overlay.resolve("layer/bin/s2q-drm-probe").toFile().setExecutable(true)
+        layout.overlay.resolve("layer/bin/s2q-crash-test").toFile().setExecutable(true)
         return layout
     }
 
@@ -251,6 +260,13 @@ class ProotIntegrationTest {
             echo from-guest > /var/log/steam2quest/selftest.txt && echo "CHECK logs=ok"
             /opt/steam2quest/bin/s2q-bridge-probe --timeout 5
             echo "CHECK probe=${'$'}?"
+            crashes=/var/log/steam2quest/crash-test.log
+            LD_PRELOAD=/opt/steam2quest/layer/libs2q_crash.so S2Q_CRASH_LOG=${'$'}crashes \
+                /opt/steam2quest/layer/bin/s2q-crash-test segv
+            echo "CHECK crash=${'$'}?"
+            cat ${'$'}crashes
+            echo "CHECK crashlog=${'$'}(grep -c 'SIGSEGV at address 0x8 (not mapped)${'$'}' ${'$'}crashes)"
+            echo "CHECK crashframes=${'$'}(grep -c 's2q-crash-test+0x' ${'$'}crashes)"
             sleep 3  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
             echo "CHECK done=yes"
         """.trimIndent() + "\n"

@@ -274,12 +274,15 @@ processes actually loaded:
 | `stand-in display: on for vrcompositor,vrserver …; its test: /dev/dri/card0: 226:0, msm 1.12.0; DSI-1 connected, 3360x1760 at 90.00 Hz; vblank every 11.1 ms` | The session preloads the stand-in display into SteamVR. Its test program (`s2q-drm-probe`) found the headset's connector there, with the immersive view's size and refresh rate. 3360x1760 at 90 Hz are the defaults it uses until it reaches the immersive view. |
 | `stand-in display: its test failed (status N)` | The test program did not find a connected connector with a mode, so vrcompositor will likely not find one either. The line before it says what it saw. |
 | `stand-in display: not used, it does not load in this guest (…)` | The library needs a newer glibc than the guest has, or is damaged. SteamVR starts without it. |
-| `vrcompositor loaded: capture layer yes; Vulkan drivers: libvulkan_freedreno.so; also: … libs2q_drm.so` | Our capture layer, our Turnip and the stand-in display are in the compositor. `no` or `none` means the Vulkan loader did not find them. |
+| `vrcompositor loaded: capture layer yes; Vulkan drivers: libvulkan_freedreno.so; also: … libs2q_drm.so libs2q_crash.so` | Our capture layer, our Turnip, the stand-in display and the crash reporter are in the compositor. `no` or `none` means the Vulkan loader did not find them. |
 | `vrcompositor environment: …` | The variables that choose its display, GPU driver and layers. |
 | `vrcompositor (pid N) ended after about N s` | It stopped. The lines after it are its log's last words, the capture log and `drm.log`. |
 | `[drm.log] … stand-in display active in vrcompositor` | The compositor found the stand-in. Its next lines say what it opened and asked the device for. |
 | `processes in this app: N` | Past 32 with Android's limit in place (Headset setup, step 3), processes get killed. |
 | `… was killed (SIGKILL)` | Most likely Android's limit on child processes. |
+| `… crashed (SIGSEGV)`, `… aborted (SIGABRT)`, `… crashed on an instruction this CPU doesn't have (SIGILL)` | A program the session started ended on that signal. For SteamVR's processes, the crash reporter's lines follow. |
+| `crash reporter: on in SteamVR's processes (log: …/crash.log)` | The session preloads `libs2q_crash.so` into SteamVR with the stand-in display. It changes nothing until a process crashes or aborts. |
+| `[crash.log] … vrserver (pid N, thread N "…"): SIGSEGV at address 0x8 (not mapped)` | Where a SteamVR process crashed: the signal and its cause, then `pc` (the instruction), `lr` (where it was called from) and a backtrace. Each address is a file and an offset into it, so it shows whether the crash is in our driver, our layer, Turnip or SteamVR itself. For our own files, `addr2line -f -e FILE OFFSET` names the function. |
 
 Once frames flow, both ends of the bridge count them, 2 s after the first
 and then every 10 s:
@@ -335,6 +338,7 @@ S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
 S2Q_CAPTURE_PACING=0             # don't hold the headset's FIFO presents to its refresh rate
 S2Q_CAPTURE_DUMP=1               # write vrcompositor's frame to logs/frames every 10 s (see Frame pictures)
+S2Q_CRASH=0                      # don't preload the crash reporter into SteamVR
 S2Q_DRM=0                        # don't preload the stand-in display into SteamVR
 S2Q_DRM_PRELOAD=global           # also preload it through the guest's /etc/ld.so.preload (see below)
 S2Q_DRM_PROCESS=vrcompositor     # the processes it acts in (default vrcompositor,vrserver; "*": any)

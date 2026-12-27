@@ -61,6 +61,25 @@ target_link_options(s2q_drm PRIVATE
   -Wl,--no-undefined)
 set_target_properties(s2q_drm PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR})
 
+# The crash reporter, preloaded into SteamVR next to the stand-in display:
+# where a process crashed, in crash.log. Plain C, nothing exported, nothing
+# needed beyond libc.
+add_library(s2q_crash SHARED src/crash.c)
+target_compile_options(s2q_crash PRIVATE -Wall -Wextra -fno-omit-frame-pointer)
+target_link_options(s2q_crash PRIVATE
+  -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/crash_exports.map
+  -Wl,--no-undefined)
+set_target_properties(s2q_crash PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR})
+# A program that crashes as it is told, for the crash reporter's tests here
+# and under PRoot. Not built for the guest, so it is not packaged.
+if(NOT CMAKE_CROSSCOMPILING)
+  find_package(Threads REQUIRED)
+  add_executable(s2q-crash-test tests/crash_test.c)
+  target_compile_options(s2q-crash-test PRIVATE -O0 -g -fno-omit-frame-pointer -Wall -Wextra)
+  target_link_libraries(s2q-crash-test PRIVATE Threads::Threads)
+  set_target_properties(s2q-crash-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)
+endif()
+
 # What a program sees of the stand-in display, through the kernel's interface
 # alone: the session's check of it in the guest, and the stand-in
 # vrcompositor of the PRoot integration test.
@@ -118,6 +137,15 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
     set_tests_properties(stand_in_display_probe PROPERTIES TIMEOUT 30
       ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:s2q_drm>;S2Q_DRM_PROCESS=s2q-drm-probe;S2Q_BRIDGE_SOCKET=${CMAKE_BINARY_DIR}/no-bridge.sock"
       PASS_REGULAR_EXPRESSION "/dev/dri/card0: 226:0, msm 1\\.12\\.0; DSI-1 connected, 3360x1760 at 90\\.00 Hz; vblank every [0-9.]+ ms")
+  endif()
+
+  # The crash reporter, preloaded into a program that crashes as it is told.
+  # A sanitizer's runtime handles the signals itself, so that build skips it.
+  if(NOT CMAKE_CXX_FLAGS MATCHES "sanitize" AND NOT CMAKE_C_FLAGS MATCHES "sanitize")
+    add_dependencies(s2q-crash-test s2q_crash)
+    add_test(NAME crash_reporter
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/crash_test.sh $<TARGET_FILE:s2q_crash> $<TARGET_FILE:s2q-crash-test>)
+    set_tests_properties(crash_reporter PROPERTIES TIMEOUT 60)
   endif()
 
   # The headset swapchain's presentation engine on its own: present modes,

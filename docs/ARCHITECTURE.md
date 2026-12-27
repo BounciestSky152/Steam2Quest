@@ -308,6 +308,14 @@ If it presents through `VK_KHR_display`, the capture layer has its frames. If
 it flips framebuffers itself, the log shows which, and the next step is to
 capture them there.
 
+The session preloads a second library with it, the crash reporter
+(`libs2q_crash.so`). If a SteamVR process crashes or aborts, it writes to
+`crash.log` where: the signal and its cause, the registers that point into
+code, and a backtrace, each address as a file and an offset. Then the signal
+goes on as it would have without it, to a handler the program installed
+before or to the default action. It takes no signal that the program
+handles itself.
+
 ## Legal and safety notes
 
 - No Valve files are in this repository, the APK, or CI artifacts. The SteamVR
