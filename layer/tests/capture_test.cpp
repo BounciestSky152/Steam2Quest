@@ -60,6 +60,18 @@ int g_failures = 0;
 constexpr uint32_t kEyeW = 64, kEyeH = 48, kW = kEyeW * 2, kH = kEyeH;
 
 s2q::BridgeServer g_server;
+std::string g_log;  // the layer's log file
+
+std::string ReadFile(const std::string &path) {
+    std::string out;
+    if (FILE *f = fopen(path.c_str(), "r")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
 
 s2q_pose Pose(float angle, float y) {
     s2q_pose p{};
@@ -654,6 +666,32 @@ void TestPresents() {
     md.maxLuminance = 200.0f;
     hdr(gpu.device, 1, &swapchain, &md);
 
+    // Two seconds after its first present, the swapchain's statistics are in
+    // the log: frames sent, and a look at the picture (every pixel of
+    // Pattern(200) has blue 200).
+    now_mode = VK_PRESENT_MODE_FIFO_KHR;
+    const int64_t stats_from = s2q::NowNs();
+    while (s2q::NowNs() - stats_from < 2200000000LL &&
+           ReadFile(g_log).find("headset frames: ") == std::string::npos) {
+        gpu.DrawAndPresent(swapchain, images, kW, kH, true, 200, &switch_mode);
+        for (int s; (s = g_server.AcquireLatestFrame()) >= 0;) g_server.ReleaseFrame(s);
+    }
+    const std::string log = ReadFile(g_log);
+    const size_t at = log.find("headset frames: ");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) {
+        const std::string line = log.substr(at, log.find('\n', at) - at);
+        printf("stats: %s\n", line.c_str());
+        unsigned sent = 0, r = 0, g = 0, b = 0;
+        CHECK(sscanf(line.c_str(), "headset frames: %u sent", &sent) == 1 && sent > 0);
+        CHECK(line.find("a present took ") != std::string::npos);
+        const size_t pic = line.find("picture: 100% not black, mean RGB ");
+        CHECK(pic != std::string::npos);
+        if (pic != std::string::npos)
+            CHECK(sscanf(line.c_str() + pic, "picture: 100%% not black, mean RGB %u %u %u", &r, &g, &b) == 3 &&
+                  b == 200);
+    }
+
     vkDestroyFence(gpu.device, acquire_fence, nullptr);
     vkDestroyFence(gpu.device, present_fence, nullptr);
     vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
@@ -783,6 +821,7 @@ int main() {
     if (!mkdtemp(dir)) return 1;
     const std::string sock = std::string(dir) + "/bridge.sock";
     std::string log = std::string(dir) + "/capture.log";
+    g_log = log;
 
     s2q::ServerConfig cfg;
     cfg.socket_path = sock;

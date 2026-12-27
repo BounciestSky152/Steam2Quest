@@ -222,7 +222,10 @@ It only acts in the process named by `S2Q_CAPTURE_PROCESS` (`vrcompositor`)
 and passes everything through elsewhere. It serializes queue submissions on
 the queues it uses and logs every display path it is asked for to
 `capture.log`. Which path the Frame's `vrcompositor` takes is the first thing
-to read there on a headset.
+to read there on a headset. Once frames flow, both the layer and the app log
+how many pass every 10 s, how long each took and what a sample of the
+picture holds (`s2q/frame_stats.hpp`), so a black headset shows on which
+side of the bridge the picture is lost.
 
 The driver reports identity distortion, so `vrcompositor` output is the
 undistorted eye images. The Quest compositor then does the lens correction.

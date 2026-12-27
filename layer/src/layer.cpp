@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "present_timeline.h"
+#include "s2q/frame_stats.hpp"
 #include "s2q/bridge_client.hpp"
 
 #define S2Q_EXPORT extern "C" __attribute__((visibility("default")))
@@ -459,6 +460,9 @@ struct Swapchain {
     std::vector<int64_t> pose_time;
     int64_t created_ns = 0;
     uint64_t frame_index = 0;
+    s2q::FrameStats stats;     // captured presents, for capture.log
+    s2q::Picture picture;      // a look at a recent frame
+    int64_t picture_ns = 0;    // when
 
     // Capture resources, made on first use.
     uint32_t cap_w = 0, cap_h = 0, cap_stride = 0;
@@ -666,8 +670,9 @@ bool RecordCapture(Swapchain *sc, uint32_t index) {
     return d->EndCommandBuffer(cb) == VK_SUCCESS;
 }
 
-// Writes the readback buffer to a bridge frame slot.
-void Publish(Swapchain *sc, uint32_t index) {
+// Writes the readback buffer to a bridge frame slot; false if the frame was
+// not sent.
+bool Publish(Swapchain *sc, uint32_t index) {
     DeviceData *d = sc->dev;
     if (!sc->coherent) {
         VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
@@ -675,24 +680,50 @@ void Publish(Swapchain *sc, uint32_t index) {
         r.size = VK_WHOLE_SIZE;
         d->InvalidateMappedMemoryRanges(d->device, 1, &r);
     }
+    // Once a second, a look at what the frame holds: a black headset is then
+    // either black here (vrcompositor drew it) or lost on the way.
+    const int64_t now = Now();
+    if (now - sc->picture_ns >= 1000000000LL) {
+        sc->picture = s2q::SamplePicture(sc->mapped, sc->cap_w, sc->cap_h, sc->cap_stride);
+        sc->picture_ns = now;
+    }
     std::lock_guard<std::mutex> lock(g_bridge.lock);
-    if (!g_bridge.client.connected()) return;
+    if (!g_bridge.client.connected()) return false;
     const int slot = g_bridge.client.BeginFrame();
-    if (slot < 0) return;
+    if (slot < 0) return false;
     const s2q_frame_slot *meta = g_bridge.client.FrameSlot(slot);
     if (meta->width != sc->cap_w || meta->height != sc->cap_h || meta->stride != sc->cap_stride) {
         // The host changed size; give the slot back as an empty frame.
         g_bridge.client.SubmitFrame(slot, 0, s2q_pose{}, 0);
-        return;
+        return false;
     }
     memcpy(g_bridge.client.FrameData(slot), sc->mapped, static_cast<size_t>(sc->cap_stride) * sc->cap_h);
     const uint64_t n = ++sc->frame_index;
     if (!g_bridge.client.SubmitFrame(slot, n, sc->pose[index], sc->pose_time[index])) {
         Log("bridge closed while sending a frame");
         g_bridge.client.Close();
-        return;
+        return false;
     }
     if (n == 1) Log("first frame sent to the headset");
+    return true;
+}
+
+// The capture's statistics for the period that just ended, in capture.log:
+// how many presents reached the headset, how long vrcompositor waited in
+// them, and what a recent frame held.
+void LogStats(Swapchain *sc, int64_t now) {
+    const s2q::FrameStats::Period p = sc->stats.End(now);
+    std::string what = sc->fake ? "headset" : "window";
+    char missed[48] = "";
+    if (p.missed) snprintf(missed, sizeof missed, ", %u not sent", p.missed);
+    char timing[128] = "";
+    if (p.done)
+        snprintf(timing, sizeof timing, "; a present took %.1f ms (%.1f of it waiting for the GPU), at most %.1f ms",
+                 p.busy_ms, p.part_ms, p.busy_max_ms);
+    const bool recent = sc->picture_ns && now - sc->picture_ns < 2000000000LL;
+    const std::string picture = recent ? s2q::Describe(sc->picture) : "";
+    Log("%s frames: %u sent in %.1f s (%.1f a second)%s%s%s%s", what.c_str(), p.done, p.seconds, p.Rate(), missed,
+        timing, picture.empty() ? "" : "; picture: ", picture.c_str());
 }
 
 // Records the head pose for a frame vrcompositor is about to render.
@@ -1612,6 +1643,7 @@ void SignalAfterQueue(DeviceData *d, VkQueue queue, QueueInfo *q, VkFence fence)
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+    const int64_t entered = Now();
     DeviceData *d = Dev(Key(queue));
     QueueInfo *q = d->Queue(queue);
 
@@ -1664,6 +1696,8 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     }
 
     VkResult result = VK_SUCCESS;
+    std::vector<bool> sent(captured.size(), false);
+    int64_t waited = 0;
     if (owner) {
         std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1683,13 +1717,25 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
             result = d->QueueSubmit(queue, 1, &si, owner->fence);
         }
         if (result == VK_SUCCESS) {
+            const int64_t wait_from = Now();
             d->WaitForFences(d->device, 1, &owner->fence, VK_TRUE, UINT64_MAX);
+            waited = Now() - wait_from;
             if (!cmds.empty()) {
-                for (const Item &it : captured) {
+                for (size_t k = 0; k < captured.size(); k++) {
+                    const Item &it = captured[k];
                     uint32_t index = info->pImageIndices[it.i];
-                    if (it.sc->cap_w == w && index < it.sc->images.size() && it.sc->readback) Publish(it.sc, index);
+                    if (it.sc->cap_w == w && index < it.sc->images.size() && it.sc->readback)
+                        sent[k] = Publish(it.sc, index);
                 }
             }
+        }
+    }
+    {
+        const int64_t now = Now();
+        for (size_t k = 0; k < captured.size(); k++) {
+            Swapchain *sc = captured[k].sc;
+            sc->stats.Note(now, sent[k], now - entered, waited);
+            if (sc->stats.Due(now)) LogStats(sc, now);
         }
     }
 

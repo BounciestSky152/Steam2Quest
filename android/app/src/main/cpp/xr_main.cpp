@@ -30,6 +30,7 @@
 
 #include "s2q/bridge_client.hpp"
 #include "s2q/bridge_server.hpp"
+#include "s2q/frame_stats.hpp"
 
 #define LOG_TAG "Steam2Quest"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -57,6 +58,8 @@ constexpr float kPanelWidthM = 1.2f, kPanelDistanceM = 1.5f;
 constexpr int64_t kPanelRedrawNs = 1000000000LL;
 // Holding both thumbsticks down this long shows or hides the panel.
 constexpr int64_t kPanelChordNs = 1500000000LL;
+// With no new frame from SteamVR for this long, the panel shows again.
+constexpr int64_t kFramesStalledNs = 5000000000LL;
 
 // ---------------------------------------------------------------------------
 // Small pose helpers (OpenXR and the bridge share conventions).
@@ -188,6 +191,12 @@ struct App {
     s2q_display display{};
     bool display_located = false;
     uint64_t frames_shown = 0;
+    // SteamVR's frames as shown, for the log and the status panel.
+    s2q::FrameStats frame_stats;
+    s2q::Picture picture;             // a look at a recent frame
+    int64_t picture_ns = 0;           // when
+    int64_t last_frame_ns = 0;        // when the newest frame arrived
+    std::string frames_line;          // what the panel says about them
 
     // Status panel: ImmersiveActivity.drawStatus draws it, from this thread.
     JNIEnv *jni = nullptr;
@@ -513,7 +522,7 @@ bool CreatePanel(App &app) {
     }
     JNIEnv *env = app.jni;
     jclass cls = env->GetObjectClass(app.android->activity->clazz);
-    app.draw_status = env->GetMethodID(cls, "drawStatus", "(IILjava/nio/ByteBuffer;Z)V");
+    app.draw_status = env->GetMethodID(cls, "drawStatus", "(IILjava/nio/ByteBuffer;ILjava/lang/String;)V");
     env->DeleteLocalRef(cls);
     if (!app.draw_status || env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -558,15 +567,32 @@ bool CreatePanel(App &app) {
     return true;
 }
 
+// Whether SteamVR's frames have stopped coming after the first.
+bool FramesStalled(const App &app, int64_t now) {
+    return app.frames_shown > 0 && now - app.last_frame_ns >= kFramesStalledNs;
+}
+
 // Redraws the panel (about once a second) and uploads it to its swapchain.
 void UpdatePanel(App &app) {
     if (!app.draw_status || app.panel_images.empty()) return;
     const int64_t now = MonotonicNs();
     if (app.panel_ready && now - app.panel_drawn_ns < kPanelRedrawNs) return;
     app.panel_drawn_ns = now;
+    // SteamVR: 0 before its first frame, 1 while its frames come, 2 once they stopped.
+    const bool stalled = FramesStalled(app, now);
+    const jint steamvr = app.frames_shown == 0 ? 0 : stalled ? 2 : 1;
+    std::string line = app.frames_line;
+    if (stalled) {
+        char buf[96];
+        snprintf(buf, sizeof buf, "No new frame from SteamVR for %lld s.",
+                 static_cast<long long>((now - app.last_frame_ns) / 1000000000LL));
+        line = buf;
+    }
     JNIEnv *env = app.jni;
-    env->CallVoidMethod(app.android->activity->clazz, app.draw_status, kPanelW, kPanelH, app.panel_buffer,
-                        static_cast<jboolean>(app.frames_shown > 0));
+    jstring jline = env->NewStringUTF(line.c_str());
+    env->CallVoidMethod(app.android->activity->clazz, app.draw_status, kPanelW, kPanelH, app.panel_buffer, steamvr,
+                        jline);
+    if (jline) env->DeleteLocalRef(jline);
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         env->ExceptionClear();
@@ -789,11 +815,36 @@ void UpdateDisplay(App &app, const XrView views_in_head[2]) {
     app.display_located = true;
 }
 
+// SteamVR's frames over the period that just ended, in the log, and a
+// shorter line for the panel.
+void LogFrameStats(App &app, int64_t now) {
+    const s2q::FrameStats::Period p = app.frame_stats.End(now);
+    const bool recent = app.picture_ns && now - app.picture_ns < 2000000000LL;
+    const std::string picture = recent ? s2q::Describe(app.picture) : "";
+    char age[64] = "";
+    if (p.age_ms >= 0) snprintf(age, sizeof age, "; poses %.0f ms old when shown", p.age_ms);
+    LOGI("SteamVR frames: %u shown in %.1f s (%.1f a second), %u repeats%s; upload %.1f ms, at most %.1f ms%s%s",
+         p.done, p.seconds, p.Rate(), p.missed, age, p.busy_ms, p.busy_max_ms, picture.empty() ? "" : "; picture: ",
+         picture.c_str());
+    char line[192];
+    if (!p.done) {
+        snprintf(line, sizeof line, "No new frame from SteamVR in the last %.0f s.", p.seconds);
+    } else {
+        snprintf(line, sizeof line, "SteamVR frames: %.0f a second%s%s%s.", p.Rate(), age,
+                 picture.empty() ? "" : "; picture: ", picture.c_str());
+    }
+    app.frames_line = line;
+}
+
 // Copies the newest guest frame (or a plain colour before the first one)
 // into the swapchain. Returns false if the swapchain was left untouched.
-bool UpdateSwapchain(App &app, const XrView views_in_stage[2]) {
+// `display_ns` is when this frame will be on the display.
+bool UpdateSwapchain(App &app, const XrView views_in_stage[2], int64_t display_ns) {
     const int slot = app.bridge.AcquireLatestFrame();
-    if (slot < 0 && app.have_image) return false;  // keep showing the last frame
+    if (slot < 0 && app.have_image) {
+        if (app.frames_shown) app.frame_stats.Note(MonotonicNs(), false);  // a repeat
+        return false;  // keep showing the last frame
+    }
 
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -809,12 +860,21 @@ bool UpdateSwapchain(App &app, const XrView views_in_stage[2]) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, app.draw_fbo);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, app.images[index].image, 0);
     if (slot >= 0) {
+        const int64_t upload_from = MonotonicNs();
         s2q_frame_slot meta;
         memcpy(&meta, app.bridge.FrameSlot(slot), sizeof(meta));  // guest-writable: copy once
         glBindTexture(GL_TEXTURE_2D, app.staging_tex);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(app.bridge.frame_stride() / 4));
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, app.bridge.FrameData(slot));
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        const int64_t uploaded = MonotonicNs();
+        // Once a second, a look at what the frame holds (the slot is ours
+        // until it is released).
+        if (uploaded - app.picture_ns >= 1000000000LL) {
+            app.picture = s2q::SamplePicture(app.bridge.FrameData(slot), static_cast<uint32_t>(w),
+                                             static_cast<uint32_t>(h), app.bridge.frame_stride());
+            app.picture_ns = uploaded;
+        }
         // Guest rows run top to bottom; GL textures bottom to top: flip.
         glBindFramebuffer(GL_READ_FRAMEBUFFER, app.read_fbo);
         glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -831,6 +891,9 @@ bool UpdateSwapchain(App &app, const XrView views_in_stage[2]) {
         }
         app.bridge.ReleaseFrame(slot);
         if (++app.frames_shown == 1) LOGI("first frame from the Steam Frame userland");
+        app.last_frame_ns = uploaded;
+        app.frame_stats.Note(uploaded, true, uploaded - upload_from, 0,
+                             meta.pose_time_ns > 0 ? display_ns - meta.pose_time_ns : s2q::FrameStats::kNoAge);
     } else {
         // Nothing from SteamVR yet: a dark backdrop placed with the current views.
         glViewport(0, 0, w, h);
@@ -915,11 +978,14 @@ void RenderFrame(App &app) {
         bool located = XR_SUCCEEDED(xrLocateViews(app.session, &li, &vs, 2, &n, views)) && n == 2 &&
                        (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
         if (located || app.have_image) {
-            UpdateSwapchain(app, views);
+            UpdateSwapchain(app, views, XrTimeToMonotonicNs(app, fs.predictedDisplayTime));
         }
+        const int64_t now = MonotonicNs();
+        if (app.frame_stats.Due(now)) LogFrameStats(app, now);
         // Until SteamVR's first frame, the status panel in place of the
-        // backdrop; after it, over SteamVR's frames when asked for.
-        const bool want_panel = app.frames_shown == 0 || app.panel_forced;
+        // backdrop; after it, over SteamVR's frames when asked for, or when
+        // they stopped coming.
+        const bool want_panel = app.frames_shown == 0 || app.panel_forced || FramesStalled(app, now);
         if (want_panel) UpdatePanel(app);
         const bool show_panel = want_panel && app.panel_ready;
         if (app.have_image && !(show_panel && app.frames_shown == 0)) {

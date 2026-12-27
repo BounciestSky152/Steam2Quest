@@ -251,6 +251,19 @@ processes actually loaded:
 | `processes in this app: N` | Past 32 with Android's limit in place (Headset setup, step 3), processes get killed. |
 | `… was killed (SIGKILL)` | Most likely Android's limit on child processes. |
 
+Once frames flow, both ends of the bridge count them, 2 s after the first
+and then every 10 s:
+
+| Line | What it means |
+|---|---|
+| `headset frames: N sent in 10.0 s (90.0 a second); a present took 4.1 ms (3.0 of it waiting for the GPU), at most 9.2 ms; picture: 64% not black, mean RGB 41 38 35` | In `capture.log`: what vrcompositor presented to the headset and the layer sent across the bridge. `picture` is a look at a recent frame. `all black` here means vrcompositor itself drew black. Most of a present spent waiting for the GPU means the GPU is the limit. |
+| `headset frames: 0 sent …, N not sent` | vrcompositor presents, but the frames don't reach the bridge: the immersive view isn't connected, or its frame size changed. |
+| `SteamVR frames: N shown in 10.0 s (45.0 a second), N repeats; poses 34 ms old when shown; upload 3.2 ms …; picture: …` | In the app's log (`adb logcat -s Steam2Quest`), and shorter on the headset panel: the frames the headset showed. Repeats are the display's frames that had no new one. `poses … old` is how far behind its head pose a frame is when shown, which the Quest's reprojection makes up. |
+
+If SteamVR stops sending frames for 5 s, the panel comes back by itself with
+`No new frame from SteamVR for N s.`, over the last frame. It closes again
+when frames come. Hold both thumbsticks down to show or hide it at any time.
+
 ## Session overrides
 
 `s2q-session` reads `~/.config/steam2quest/session.conf` inside the guest,

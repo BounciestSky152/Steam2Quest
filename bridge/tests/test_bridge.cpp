@@ -17,6 +17,7 @@
 
 #include "s2q/bridge_client.hpp"
 #include "s2q/bridge_server.hpp"
+#include "s2q/frame_stats.hpp"
 
 static int g_failures = 0;
 
@@ -315,6 +316,53 @@ void TestDisconnects() {
     CHECK(!f.client.Connect(UniqueAbstractName("bye"), S2Q_ROLE_TOOL, &err, 100));
 }
 
+void TestFrameStats() {
+    // A 100 x 10 picture, black but for its left quarter, which is (200, 100, 50).
+    const uint32_t w = 100, h = 10, stride = w * 4 + 16;
+    std::vector<uint8_t> px(static_cast<size_t>(stride) * h, 0);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w / 4; x++) {
+            uint8_t *p = &px[y * stride + x * 4];
+            p[0] = 200, p[1] = 100, p[2] = 50, p[3] = 255;
+        }
+    Picture pic = SamplePicture(px.data(), w, h, stride, 20, 5);
+    CHECK(pic.samples == 100);
+    CHECK(pic.lit == 25);
+    CHECK(pic.mean[0] == 50 && pic.mean[1] == 25 && pic.mean[2] == 12);
+    CHECK(Describe(pic) == "25% not black, mean RGB 50 25 12");
+    // More samples asked for than pixels: each pixel once.
+    CHECK(SamplePicture(px.data(), w, h, stride, 1000, 1000).samples == w * h);
+    CHECK(Describe(SamplePicture(px.data(), w, h, stride - 20)) == "");  // rows too short
+    CHECK(Describe(Picture{}) == "");
+
+    std::vector<uint8_t> dark(static_cast<size_t>(stride) * h, Picture::kBlack);
+    CHECK(Describe(SamplePicture(dark.data(), w, h, stride)) == "all black");
+    dark[(h / 2) * stride + 4 * (w / 2)] = 9;  // one pixel in a thousand, not black
+    Picture faint = SamplePicture(dark.data(), w, h, stride, 1000, 1000);
+    CHECK(faint.lit == 1);
+    CHECK(LitShare(faint) == "under 1%");
+
+    const int64_t ms = 1000000;
+    FrameStats st(2000 * ms, 10000 * ms);
+    CHECK(!st.Started() && !st.Due(5000 * ms));
+    st.Note(1000 * ms, true, 4 * ms, 1 * ms, 30 * ms);
+    st.Note(1011 * ms, true, 6 * ms, 3 * ms, 10 * ms);
+    st.Note(1022 * ms, false, 99 * ms);  // not passed on: no time counted
+    st.Note(1033 * ms, true, 2 * ms, 2 * ms);  // no pose age
+    CHECK(st.Started() && st.start() == 1000 * ms);
+    CHECK(!st.Due(2999 * ms) && st.Due(3000 * ms));
+    FrameStats::Period p = st.End(3000 * ms);
+    CHECK(p.seconds == 2.0);
+    CHECK(p.done == 3 && p.missed == 1);
+    CHECK(p.Rate() == 1.5);
+    CHECK(p.busy_ms == 4.0 && p.busy_max_ms == 6.0 && p.part_ms == 2.0);
+    CHECK(p.age_ms == 20.0);
+    // Later periods are the long ones, and start empty.
+    CHECK(!st.Due(12999 * ms) && st.Due(13000 * ms));
+    p = st.End(13000 * ms);
+    CHECK(p.done == 0 && p.missed == 0 && p.age_ms == -1 && p.busy_max_ms == 0 && p.Rate() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +377,7 @@ int main() {
         {"seqlock under load", TestSeqlockUnderLoad},
         {"filesystem socket", TestFilesystemSocket},
         {"disconnects", TestDisconnects},
+        {"frame stats", TestFrameStats},
     };
     for (auto &t : tests) {
         int before = g_failures;

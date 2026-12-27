@@ -33,6 +33,7 @@
     <string name="panel_title">Steam2Quest (build %1$s)</string>
     <string name="panel_starting">Starting SteamVR and Steam. The session log follows; this panel closes when SteamVR sends its first frame. Hold both thumbsticks down to bring it back later.</string>
     <string name="panel_over_steamvr">SteamVR is showing. Hold both thumbsticks down to hide this panel.</string>
+    <string name="panel_stalled">SteamVR stopped sending frames. The session log follows; this panel closes when they come again.</string>
     <string name="panel_ended">The session ended (status %1$d). Start it again from the Steam2Quest window.</string>
     <string name="panel_killed">Android killed the session (SIGKILL), most likely for its limit on an app\'s child processes. Lift the limit as docs/BUILDING.md, Headset setup, step 3 shows, then start again from the Steam2Quest window.</string>
     <string name="panel_error">The session could not start: %1$s</string>

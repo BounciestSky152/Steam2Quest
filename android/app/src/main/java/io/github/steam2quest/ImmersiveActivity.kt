@@ -29,6 +29,10 @@ class ImmersiveActivity : NativeActivity() {
         color = Color.rgb(0xa8, 0xb2, 0xc4)
         textSize = 24f
     }
+    private val framesPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0x8f, 0xd1, 0x9e)
+        textSize = 24f
+    }
     private val rulePaint = Paint().apply { color = Color.rgb(0x2c, 0x33, 0x40) }
     private val logPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(0xd8, 0xde, 0xe9)
@@ -45,13 +49,15 @@ class ImmersiveActivity : NativeActivity() {
      * Draws the panel the immersive view shows until SteamVR's first frame:
      * the session's state and the newest lines of its log. The native code
      * calls this on its render thread about once a second, with room for
-     * [width] x [height] RGBA pixels, bottom row first, as GL takes them;
-     * [steamvrShowing] once SteamVR's frames are on screen (the panel then
-     * shows over them, on request).
+     * [width] x [height] RGBA pixels, bottom row first, as GL takes them.
+     * [steamvr] is [STEAMVR_STARTING] before SteamVR's first frame,
+     * [STEAMVR_SHOWING] while its frames come (the panel then shows over them,
+     * on request) and [STEAMVR_STALLED] once they stopped; [frames] says how
+     * they come, or is empty.
      * The release build is not minified, so nothing strips this method.
      */
     @Suppress("unused") // called from libs2q_xr.so
-    fun drawStatus(width: Int, height: Int, out: ByteBuffer, steamvrShowing: Boolean) {
+    fun drawStatus(width: Int, height: Int, out: ByteBuffer, steamvr: Int, frames: String) {
         try {
             val bmp = panel?.takeIf { it.width == width && it.height == height }
                 ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { panel = it }
@@ -64,10 +70,18 @@ class ImmersiveActivity : NativeActivity() {
             var y = margin - titlePaint.ascent()
             c.drawText(getString(R.string.panel_title, BuildConfig.COMMIT), margin, y, titlePaint)
             y += titlePaint.descent() + 10f
-            for (line in wrap(note(steamvrShowing), notePaint, right - margin)) {
+            for (line in wrap(note(steamvr), notePaint, right - margin)) {
                 y -= notePaint.ascent()
                 c.drawText(line, margin, y, notePaint)
                 y += notePaint.descent()
+            }
+            if (frames.isNotEmpty()) {
+                y += 6f
+                for (line in wrap(frames, framesPaint, right - margin)) {
+                    y -= framesPaint.ascent()
+                    c.drawText(line, margin, y, framesPaint)
+                    y += framesPaint.descent()
+                }
             }
             y += 18f
             c.drawRect(margin, y, right, y + 2f, rulePaint)
@@ -88,13 +102,19 @@ class ImmersiveActivity : NativeActivity() {
         }
     }
 
-    private fun note(steamvrShowing: Boolean): String {
+    private fun note(steamvr: Int): String {
         SessionService.lastError?.let { return getString(R.string.panel_error, it) }
         if (!SessionService.running) {
             if (SessionService.lastKilled) return getString(R.string.panel_killed)
             SessionService.lastExitCode?.let { return getString(R.string.panel_ended, it) }
         }
-        return getString(if (steamvrShowing) R.string.panel_over_steamvr else R.string.panel_starting)
+        return getString(
+            when (steamvr) {
+                STEAMVR_SHOWING -> R.string.panel_over_steamvr
+                STEAMVR_STALLED -> R.string.panel_stalled
+                else -> R.string.panel_starting
+            },
+        )
     }
 
     /** Breaks [text] into lines no wider than [width] at word boundaries. */
@@ -115,6 +135,11 @@ class ImmersiveActivity : NativeActivity() {
     }
 
     companion object {
+        // SteamVR's state, as drawStatus gets it.
+        const val STEAMVR_STARTING = 0
+        const val STEAMVR_SHOWING = 1
+        const val STEAMVR_STALLED = 2
+
         init {
             // Load the C++ runtime and the OpenXR loader before NativeActivity
             // dlopens libs2q_xr.so.
