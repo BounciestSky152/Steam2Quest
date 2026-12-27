@@ -174,6 +174,13 @@ How it's done:
 - When `/dev/kgsl-3d0` exists, `s2q-session` points `VK_ICD_FILENAMES` at it
   and sets `MESA_LOADER_DRIVER_OVERRIDE=zink`. The Frame's own Mesa then runs
   OpenGL through Zink on top of this Turnip, so no OpenGL driver is shipped.
+- KGSL has no DRM render node. gamescope's Xwayland therefore runs without
+  glamor or DRI3, and its Wayland server offers no dma-buf protocol. Turnip's
+  normal window path needs one of the two, so the session sets
+  `MESA_VK_WSI_DEBUG=sw`. Windows then get each frame through the CPU: shared
+  memory for Wayland, PutImage for X11. That covers Vulkan and Zink windows,
+  for example Steam's own. SteamVR's compositor draws to the stand-in display
+  and gamescope to SteamVR's overlays, so neither goes through a window.
 - `s2q-image` reports whether the image's own Turnip was built with KGSL and
   whether its Mesa has Zink (`gpu` in the bundle manifest).
 - Adreno 740 (Quest 3) vs 750 (Frame): Turnip supports both. Pipeline caches

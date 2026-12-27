@@ -18,6 +18,7 @@
 #   S2Q_ENV_CHECK=0             (don't check what works in the guest at the start)
 #   S2Q_CAPTURE_DUMP=1          (vrcompositor's frame as a picture in logs/frames, every 10 s)
 #   S2Q_CRASH=0                 (no crash reporter in SteamVR's processes)
+#   MESA_VK_WSI_DEBUG=          (windows through DRI3 and dma-bufs; on KGSL the default is sw)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
@@ -118,6 +119,16 @@ for mesa in "${S2Q_MESA:-}" "$HOME/.local/share/steam2quest/mesa" "$S2Q/mesa"; d
         export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd"
         export MESA_LOADER_DRIVER_OVERRIDE=zink
         export TU_DEBUG="${TU_DEBUG:-noconform}"
+        # Without a DRM render node, gamescope's Xwayland has no DRI3 and its
+        # Wayland server no dma-buf protocol, so Turnip could present to no
+        # window, Zink's included. Mesa's software path copies each frame to
+        # the window server instead. MESA_VK_WSI_DEBUG= in session.conf
+        # turns it off.
+        export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG-sw}"
+        case ",$MESA_VK_WSI_DEBUG," in
+            *,sw,*) log "GPU: windows get their frames through Mesa's software path (MESA_VK_WSI_DEBUG=$MESA_VK_WSI_DEBUG)" ;;
+            *) log "GPU: windows get their frames through DRI3 and dma-bufs, which need a render node (MESA_VK_WSI_DEBUG=$MESA_VK_WSI_DEBUG)" ;;
+        esac
         break
     fi
 done
