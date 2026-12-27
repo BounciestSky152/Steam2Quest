@@ -117,7 +117,15 @@ if [ -n "$compositor" ]; then
         mkdir -p "$out${f%/*}"
         cp -L "$f" "$out$f"
     done
-    echo "vrcompositor: $compositor, with $interp, $libc and libm.so.6"
+    # The unwinder that glibc's backtrace() loads, which the crash reporter
+    # uses, as the Frame's image has it.
+    gcc_s=$(gcc -print-file-name=libgcc_s.so.1 2>/dev/null || true)
+    if [ -f "$gcc_s" ]; then
+        cp -L "$gcc_s" "$out${libc%/*}/libgcc_s.so.1"
+    else
+        echo "no libgcc_s.so.1 found: the crash reporter will have no unwinder in the test rootfs" >&2
+    fi
+    echo "vrcompositor: $compositor, with $interp, $libc, libm.so.6 and libgcc_s.so.1"
 fi
 
 echo "test rootfs in $out ($(du -sh "$out" | cut -f1))"

@@ -1,6 +1,7 @@
 // Crashes the way it is told to, for the crash reporter's test
-// (crash_test.sh): segv, abort, thread (a SIGSEGV in a named thread), own (a
-// SIGSEGV that its own handler takes), ok (no crash).
+// (crash_test.sh): segv, abort, thread (a SIGSEGV in a named thread),
+// nounwind (a SIGSEGV in code without unwind tables, crash_nounwind.c), own
+// (a SIGSEGV that its own handler takes), ok (no crash).
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
@@ -9,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+void s2q_test_nounwind_caller(int depth, volatile int *p);  // crash_nounwind.c
 
 __attribute__((noinline)) void s2q_test_crash_here(volatile int *p) { *p = 42; }
 
@@ -36,6 +39,7 @@ int main(int argc, char **argv) {
     const char *what = argc > 1 ? argv[1] : "segv";
     if (!strcmp(what, "segv")) s2q_test_deeper(3, (volatile int *)8);
     if (!strcmp(what, "abort")) abort();
+    if (!strcmp(what, "nounwind")) s2q_test_nounwind_caller(3, (volatile int *)8);
     if (!strcmp(what, "thread")) {
         pthread_t t;
         pthread_create(&t, NULL, crasher, NULL);

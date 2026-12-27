@@ -80,10 +80,14 @@ class ProotIntegrationTest {
         assertEquals("from-guest", Files.readString(layout.logs.resolve("selftest.txt")).trim())
         check("probe", "0")
         // The crash reporter under PRoot, which sees every signal first: the
-        // report, and the program still ends on SIGSEGV.
+        // report with the unwinder's backtrace, and the program still ends on
+        // SIGSEGV. Then a crash in code without unwind tables, past which the
+        // frame records go on.
         check("crash", "139")
         check("crashlog", "1")
-        assertTrue((checks["crashframes"]?.toIntOrNull() ?: 0) >= 4, "CHECK crashframes\n$log")
+        assertTrue((checks["crashframes"]?.toIntOrNull() ?: 0) >= 6, "CHECK crashframes\n$log")
+        check("nounwind", "139")
+        assertTrue((checks["nounwindrecords"]?.toIntOrNull() ?: 0) >= 4, "CHECK nounwindrecords\n$log")
         check("done", "yes")
         assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
         // The session script's own bridge check, before the session command.
@@ -266,7 +270,13 @@ class ProotIntegrationTest {
             echo "CHECK crash=${'$'}?"
             cat ${'$'}crashes
             echo "CHECK crashlog=${'$'}(grep -c 'SIGSEGV at address 0x8 (not mapped)${'$'}' ${'$'}crashes)"
-            echo "CHECK crashframes=${'$'}(grep -c 's2q-crash-test+0x' ${'$'}crashes)"
+            echo "CHECK crashframes=${'$'}(grep -c '     #[0-9]* 0x.*s2q-crash-test+0x' ${'$'}crashes)"
+            : > ${'$'}crashes
+            LD_PRELOAD=/opt/steam2quest/layer/libs2q_crash.so S2Q_CRASH_LOG=${'$'}crashes \
+                /opt/steam2quest/layer/bin/s2q-crash-test nounwind
+            echo "CHECK nounwind=${'$'}?"
+            cat ${'$'}crashes
+            echo "CHECK nounwindrecords=${'$'}(grep -c '     0x.*s2q-crash-test+0x' ${'$'}crashes)"
             sleep 3  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
             echo "CHECK done=yes"
         """.trimIndent() + "\n"

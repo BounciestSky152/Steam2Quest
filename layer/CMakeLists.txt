@@ -74,7 +74,9 @@ set_target_properties(s2q_crash PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${S2Q_LAYER_
 # and under PRoot. Not built for the guest, so it is not packaged.
 if(NOT CMAKE_CROSSCOMPILING)
   find_package(Threads REQUIRED)
-  add_executable(s2q-crash-test tests/crash_test.c)
+  add_executable(s2q-crash-test tests/crash_test.c tests/crash_nounwind.c)
+  set_source_files_properties(tests/crash_nounwind.c PROPERTIES
+    COMPILE_OPTIONS "-fno-asynchronous-unwind-tables;-fno-unwind-tables")
   target_compile_options(s2q-crash-test PRIVATE -O0 -g -fno-omit-frame-pointer -Wall -Wextra)
   target_link_libraries(s2q-crash-test PRIVATE Threads::Threads)
   set_target_properties(s2q-crash-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)

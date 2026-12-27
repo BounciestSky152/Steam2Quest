@@ -152,8 +152,11 @@ jobs:
           gcc -O2 -fPIC -shared -fno-omit-frame-pointer -Wall -Wextra -Werror \
             -Wl,--version-script=layer/src/crash_exports.map -Wl,--no-undefined \
             -o build/crash/libs2q_crash.so layer/src/crash.c
+          gcc -O0 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
+            -fno-asynchronous-unwind-tables -fno-unwind-tables \
+            -c -o build/crash/crash_nounwind.o layer/tests/crash_nounwind.c
           gcc -O0 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread \
-            -o build/crash/s2q-crash-test layer/tests/crash_test.c
+            -o build/crash/s2q-crash-test layer/tests/crash_test.c build/crash/crash_nounwind.o
           file build/crash/libs2q_crash.so | grep -q 'ARM aarch64'
       - name: Test it
         run: layer/tests/crash_test.sh build/crash/libs2q_crash.so build/crash/s2q-crash-test

@@ -343,23 +343,32 @@ static void report(int sig, const siginfo_t *info, const ucontext_t *uc) {
     // it are this handler's.
     void *frames[64];
     const int n = backtrace(frames, 64);
-    int first = 0;
-    for (int i = 0; i < n; i++) {
+    int first = pc ? -1 : 0;
+    for (int i = 0; pc && i < n; i++) {
         const uint64_t a = (uint64_t)(uintptr_t)frames[i];
-        if (pc && a >= pc - 4 && a <= pc + 4) {
+        if (a >= pc - 4 && a <= pc + 4) {
             first = i;
             break;
         }
     }
     int shown = 0;
-    put(&o, "  backtrace:");
-    line(&o);
-    for (int i = first; i < n; i++, shown++) {
-        put(&o, "    #");
-        put_dec(&o, shown);
-        put(&o, " ");
-        put_where(&o, (uint64_t)(uintptr_t)frames[i]);
+    if (n <= 0) {
+        // glibc's backtrace() needs libgcc_s.so.1, which it loads itself.
+        put(&o, "  backtrace: none (no unwinder: libgcc_s.so.1 didn't load)");
         line(&o);
+    } else if (first < 0) {
+        put(&o, "  backtrace: none (the unwinder didn't get past the signal)");
+        line(&o);
+    } else {
+        put(&o, "  backtrace:");
+        line(&o);
+        for (int i = first; i < n; i++, shown++) {
+            put(&o, "    #");
+            put_dec(&o, shown);
+            put(&o, " ");
+            put_where(&o, (uint64_t)(uintptr_t)frames[i]);
+            line(&o);
+        }
     }
     // Code built without unwind tables stops the unwinder early; frame
     // records (frame pointer, return address) may still go on.
