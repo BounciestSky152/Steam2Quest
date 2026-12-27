@@ -120,6 +120,14 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
       PASS_REGULAR_EXPRESSION "/dev/dri/card0: 226:0, msm 1\\.12\\.0; DSI-1 connected, 3360x1760 at 90\\.00 Hz; vblank every [0-9.]+ ms")
   endif()
 
+  # The headset swapchain's presentation engine on its own: present modes,
+  # free images and present IDs.
+  add_executable(present_timeline_test tests/present_timeline_test.cpp)
+  target_include_directories(present_timeline_test PRIVATE src)
+  target_link_libraries(present_timeline_test PRIVATE Threads::Threads)
+  add_test(NAME present_timeline COMMAND present_timeline_test)
+  set_tests_properties(present_timeline PROPERTIES TIMEOUT 30)
+
   add_test(NAME capture_layer COMMAND capture_test)
   set(S2Q_CAPTURE_ENV "XDG_DATA_HOME=${S2Q_TEST_XDG};VK_DRIVER_FILES=${S2Q_LAVAPIPE_ICD};VK_ICD_FILENAMES=${S2Q_LAVAPIPE_ICD};S2Q_CAPTURE=1")
   set_tests_properties(capture_layer PROPERTIES TIMEOUT 120 ENVIRONMENT "${S2Q_CAPTURE_ENV}")

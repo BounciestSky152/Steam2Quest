@@ -186,7 +186,21 @@ for one, the way ALVR's Linux layer does:
    so this works on a driver that has none of them.
 2. **Owned swapchains.** Swapchains on that surface are made of ordinary
    images the layer creates. Acquire hands them out in turn and signals the
-   app's semaphore or fence on a queue.
+   app's semaphore or fence on a queue. Presents are paced the way the
+   display's own swapchain would pace them (`present_timeline.h`), on the
+   Quest's vblank clock. In FIFO mode a presented image is shown at its
+   vblank, after the ones queued before it. The image it replaces is free
+   again at that vblank, and acquire waits for it. So a compositor that
+   renders as fast as its swapchain allows runs at the display's rate, as
+   it would on the Frame, instead of competing for the GPU with the Quest's
+   own compositor. Mailbox and immediate presents don't wait. The layer
+   handles the present features Mesa's drivers offer, so none of them
+   reaches the driver with a swapchain it doesn't know:
+   - present IDs and `vkWaitForPresentKHR`, which returns at the vblank
+     that shows the present;
+   - present fences, image release and per-present mode switches from
+     `VK_EXT_swapchain_maintenance1`;
+   - HDR metadata, which the virtual display ignores.
 3. **Capture on present.** When an image is acquired, the layer records the
    Quest's head pose from the bridge. On present it waits for the app's
    rendering, blits the image into an RGBA8 staging image (this also swaps

@@ -4,6 +4,9 @@
 //                  acquire extensions, presents to it, and checks that each
 //                  frame reaches the bridge with the right pixels and the head
 //                  pose of the moment the image was acquired; vblank events.
+//   presents     - the headset's swapchain paces FIFO presents to the display
+//                  and not immediate ones, signals present fences, gives
+//                  back released images and keeps HDR metadata from the driver.
 //   window mode  - a swapchain the size of the headset on an ordinary surface
 //                  (VK_EXT_headless_surface) is captured; other sizes are not.
 //   inactive     - in a process the layer isn't meant for, it stays out of
@@ -181,14 +184,16 @@ struct Gpu {
     VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
 
-    void Init(VkPhysicalDevice phys, std::vector<const char *> exts) {
+    // `features` and `queue_next` go into the device's and the queue's pNext.
+    void Init(VkPhysicalDevice phys, std::vector<const char *> exts, const void *features = nullptr,
+              const void *queue_next = nullptr) {
         pd = phys;
         float prio = 1.0f;
-        VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queue_next};
         qi.queueFamilyIndex = 0;
         qi.queueCount = 1;
         qi.pQueuePriorities = &prio;
-        VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, features};
         ci.queueCreateInfoCount = 1;
         ci.pQueueCreateInfos = &qi;
         ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
@@ -242,11 +247,15 @@ struct Gpu {
     }
 
     // Acquires an image of `swapchain`, fills it with Pattern(tag) and
-    // presents it. `bgra` says how the swapchain stores its channels.
+    // presents it. `bgra` says how the swapchain stores its channels;
+    // `present_next` goes into the present's pNext, and the time the acquire
+    // took is added to `*acquiring`.
     void DrawAndPresent(VkSwapchainKHR swapchain, const std::vector<VkImage> &images, uint32_t w, uint32_t h,
-                        bool bgra, uint8_t tag) {
+                        bool bgra, uint8_t tag, const void *present_next = nullptr, int64_t *acquiring = nullptr) {
         uint32_t index = 0;
+        const int64_t start = s2q::NowNs();
         VK(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index));
+        if (acquiring) *acquiring += s2q::NowNs() - start;
         for (uint32_t y = 0; y < h; y++) {
             for (uint32_t x = 0; x < w; x++) {
                 uint8_t px[4];
@@ -292,7 +301,7 @@ struct Gpu {
         si.pSignalSemaphores = &rendered;
         VK(vkResetFences(device, 1, &fence));
         VK(vkQueueSubmit(queue, 1, &si, fence));
-        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, present_next};
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &rendered;
         pi.swapchainCount = 1;
@@ -308,8 +317,9 @@ struct Gpu {
 };
 
 VkSwapchainKHR MakeSwapchain(VkDevice device, VkSurfaceKHR surface, VkFormat format, uint32_t w, uint32_t h,
-                             std::vector<VkImage> *images) {
-    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+                             std::vector<VkImage> *images, VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR,
+                             const void *next = nullptr) {
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, next};
     ci.surface = surface;
     ci.minImageCount = 2;
     ci.imageFormat = format;
@@ -320,7 +330,7 @@ VkSwapchainKHR MakeSwapchain(VkDevice device, VkSurfaceKHR surface, VkFormat for
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    ci.presentMode = mode;
     ci.clipped = VK_TRUE;
     VkSwapchainKHR swapchain;
     VK(vkCreateSwapchainKHR(device, &ci, nullptr, &swapchain));
@@ -498,6 +508,160 @@ void TestDirectMode() {
     vkDestroyInstance(instance, nullptr);
 }
 
+// ---------------------------------------------------------------- presents
+
+// A surface on the headset's display, found the short way.
+VkSurfaceKHR HeadsetSurface(VkInstance instance, VkPhysicalDevice pd) {
+    auto getDisplays = Proc<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(instance, "vkGetPhysicalDeviceDisplayPropertiesKHR");
+    VkDisplayPropertiesKHR dp{};
+    uint32_t n = 1;
+    VK(getDisplays(pd, &n, &dp));
+    auto getModes = Proc<PFN_vkGetDisplayModePropertiesKHR>(instance, "vkGetDisplayModePropertiesKHR");
+    VkDisplayModePropertiesKHR mode{};
+    n = 1;
+    VK(getModes(pd, dp.display, &n, &mode));
+    auto createSurface = Proc<PFN_vkCreateDisplayPlaneSurfaceKHR>(instance, "vkCreateDisplayPlaneSurfaceKHR");
+    VkDisplaySurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR};
+    si.displayMode = mode.displayMode;
+    si.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    si.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+    si.imageExtent = {kW, kH};
+    VkSurfaceKHR surface;
+    VK(createSurface(instance, &si, nullptr, &surface));
+    return surface;
+}
+
+// The headset swapchain's presentation engine, through the swapchain
+// extensions lavapipe has (VK_EXT_swapchain_maintenance1, VK_EXT_hdr_metadata).
+void TestPresents() {
+    printf("== headset presents\n");
+    VkInstance instance = MakeInstance({VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME,
+                                        VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+                                        VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME});
+    VkPhysicalDevice pd = FirstDevice(instance);
+    VkSurfaceKHR surface = HeadsetSurface(instance, pd);
+
+    // FIFO can be switched to any of the surface's modes at a present.
+    auto caps2 = Proc<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+    VkSurfacePresentModeEXT asked{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT};
+    asked.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    VkPhysicalDeviceSurfaceInfo2KHR si{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, &asked};
+    si.surface = surface;
+    VkSurfacePresentModeCompatibilityEXT compat{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_EXT};
+    VkSurfaceCapabilities2KHR caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &compat};
+    VK(caps2(pd, &si, &caps));
+    CHECK(caps.surfaceCapabilities.currentExtent.width == kW && caps.surfaceCapabilities.currentExtent.height == kH);
+    CHECK(compat.presentModeCount == 3);
+    VkPresentModeKHR compatible[3]{};
+    compat.presentModeCount = 3;
+    compat.pPresentModes = compatible;
+    VK(caps2(pd, &si, &caps));
+    bool immediate_ok = false;
+    for (VkPresentModeKHR m : compatible) immediate_ok |= m == VK_PRESENT_MODE_IMMEDIATE_KHR;
+    CHECK(immediate_ok);
+
+    // A realtime queue, which lavapipe grants.
+    VkDeviceQueueGlobalPriorityCreateInfoKHR priority{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+    priority.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT m1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+    m1.swapchainMaintenance1 = VK_TRUE;
+    Gpu gpu;
+    gpu.Init(pd,
+             {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+              VK_EXT_HDR_METADATA_EXTENSION_NAME, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME},
+             &m1, &priority);
+
+    const VkPresentModeKHR modes[] = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+    VkSwapchainPresentModesCreateInfoEXT allowed{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT};
+    allowed.presentModeCount = 2;
+    allowed.pPresentModes = modes;
+    std::vector<VkImage> images;
+    VkSwapchainKHR swapchain = MakeSwapchain(gpu.device, surface, VK_FORMAT_B8G8R8A8_UNORM, kW, kH, &images,
+                                             VK_PRESENT_MODE_FIFO_KHR, &allowed);
+    CHECK(images.size() == 3);
+
+    // FIFO at 90 Hz: once the images are queued, each acquire waits for the
+    // vblank that frees one, so 12 frames take at least 9 periods.
+    constexpr int kFrames = 12;
+    constexpr int64_t kPeriod = 11111111;
+    int64_t acquiring = 0;
+    int64_t start = s2q::NowNs();
+    for (int k = 0; k < kFrames; k++) gpu.DrawAndPresent(swapchain, images, kW, kH, true, 1, nullptr, &acquiring);
+    const int64_t fifo = s2q::NowNs() - start;
+    printf("FIFO: %d frames in %.1f ms, %.1f ms of it in acquires\n", kFrames, fifo / 1e6, acquiring / 1e6);
+    CHECK(fifo >= 8 * kPeriod);
+    CHECK(acquiring >= 6 * kPeriod);
+
+    // Immediate, switched to at each present: nothing waits (after the first
+    // acquire, which may still wait for a FIFO image).
+    VkPresentModeKHR now_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    VkSwapchainPresentModeInfoEXT switch_mode{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT};
+    switch_mode.swapchainCount = 1;
+    switch_mode.pPresentModes = &now_mode;
+    gpu.DrawAndPresent(swapchain, images, kW, kH, true, 2, &switch_mode);
+    acquiring = 0;
+    start = s2q::NowNs();
+    for (int k = 0; k < kFrames; k++) gpu.DrawAndPresent(swapchain, images, kW, kH, true, 2, &switch_mode, &acquiring);
+    printf("immediate: %d frames in %.1f ms, %.1f ms of it in acquires\n", kFrames, (s2q::NowNs() - start) / 1e6,
+           acquiring / 1e6);
+    CHECK(acquiring < 3 * kPeriod);
+
+    // A present fence signals once the present's work is done.
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence present_fence;
+    VK(vkCreateFence(gpu.device, &fi, nullptr, &present_fence));
+    VkSwapchainPresentFenceInfoEXT pf{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, &switch_mode};
+    pf.swapchainCount = 1;
+    pf.pFences = &present_fence;
+    gpu.DrawAndPresent(swapchain, images, kW, kH, true, 3, &pf);
+    CHECK(vkWaitForFences(gpu.device, 1, &present_fence, VK_TRUE, 1000000000ull) == VK_SUCCESS);
+
+    // Acquired images given back unpresented can be acquired again. (The one
+    // on the screen can't, until another present replaces it.)
+    auto release = DProc<PFN_vkReleaseSwapchainImagesEXT>(gpu.device, "vkReleaseSwapchainImagesEXT");
+    VkFence acquire_fence;
+    VK(vkCreateFence(gpu.device, &fi, nullptr, &acquire_fence));
+    std::vector<uint32_t> held;
+    for (size_t k = 0; k <= images.size(); k++) {
+        uint32_t index = 0;
+        VK(vkResetFences(gpu.device, 1, &acquire_fence));
+        const VkResult r = vkAcquireNextImageKHR(gpu.device, swapchain, 0, VK_NULL_HANDLE, acquire_fence, &index);
+        if (r != VK_SUCCESS) {
+            CHECK(r == VK_NOT_READY);
+            break;
+        }
+        VK(vkWaitForFences(gpu.device, 1, &acquire_fence, VK_TRUE, 1000000000ull));
+        held.push_back(index);
+    }
+    CHECK(held.size() == images.size() - 1);
+    VkReleaseSwapchainImagesInfoEXT ri{VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT};
+    ri.swapchain = swapchain;
+    ri.imageIndexCount = static_cast<uint32_t>(held.size());
+    ri.pImageIndices = held.data();
+    VK(release(gpu.device, &ri));
+    uint32_t again = 0;
+    VK(vkResetFences(gpu.device, 1, &acquire_fence));
+    CHECK(vkAcquireNextImageKHR(gpu.device, swapchain, 0, VK_NULL_HANDLE, acquire_fence, &again) == VK_SUCCESS);
+    VK(vkWaitForFences(gpu.device, 1, &acquire_fence, VK_TRUE, 1000000000ull));
+    ri.imageIndexCount = 1;
+    ri.pImageIndices = &again;
+    VK(release(gpu.device, &ri));
+
+    // HDR metadata for the headset never reaches the driver, which doesn't
+    // know its swapchain.
+    auto hdr = DProc<PFN_vkSetHdrMetadataEXT>(gpu.device, "vkSetHdrMetadataEXT");
+    VkHdrMetadataEXT md{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    md.maxLuminance = 200.0f;
+    hdr(gpu.device, 1, &swapchain, &md);
+
+    vkDestroyFence(gpu.device, acquire_fence, nullptr);
+    vkDestroyFence(gpu.device, present_fence, nullptr);
+    vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
+    gpu.Destroy();
+    vkDestroySurfaceKHR(instance, surface, nullptr);
+    vkDestroyInstance(instance, nullptr);
+}
+
 // ------------------------------------------------------------- window mode
 
 void TestWindowMode() {
@@ -643,6 +807,7 @@ int main() {
     }
 
     TestDirectMode();
+    TestPresents();
     TestWindowMode();
     TestStandIn();
     TestInactive();

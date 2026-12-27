@@ -11,7 +11,9 @@
 //   - display-plane surfaces and swapchains on it, whose images the layer owns;
 //   - on present, a GPU copy of the image into a bridge frame slot, tagged with
 //     the head pose that was current when the image was acquired;
-//   - vblank events (VK_EXT_display_control) timed from the Quest's display.
+//   - vblank events (VK_EXT_display_control) timed from the Quest's display,
+//     and presents paced to it the way the display's swapchain would pace
+//     them, with present IDs, present waits and present fences.
 //
 // If vrcompositor instead renders into an ordinary window the size of the
 // headset (extended mode), that swapchain is passed through and copied too.
@@ -45,6 +47,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "present_timeline.h"
 #include "s2q/bridge_client.hpp"
 
 #define S2Q_EXPORT extern "C" __attribute__((visibility("default")))
@@ -255,6 +258,10 @@ struct DeviceData {
     DECL(QueuePresentKHR);
     DECL(GetSwapchainStatusKHR);
     DECL(GetDeviceGroupSurfacePresentModesKHR);
+    DECL(WaitForPresentKHR);
+    DECL(ReleaseSwapchainImagesEXT);
+    PFN_vkReleaseSwapchainImagesEXT ReleaseSwapchainImagesKHR = nullptr;  // the same call, promoted
+    DECL(SetHdrMetadataEXT);
 
     // The queue's family and lock, for queues we've seen.
     QueueInfo *Queue(VkQueue q) {
@@ -358,6 +365,50 @@ VkSurfaceCapabilitiesKHR FakeSurfaceCaps() {
     return c;
 }
 
+// Any of them, and a switch between them at any present: the layer's
+// swapchain paces each one itself.
+const std::vector<VkPresentModeKHR> &FakePresentModes() {
+    static const std::vector<VkPresentModeKHR> m = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
+                                                    VK_PRESENT_MODE_MAILBOX_KHR};
+    return m;
+}
+
+// The fake surface's capabilities, with the structures chained to the query
+// filled in (the ones it doesn't know keep what the caller put there).
+void FillFakeSurfaceCaps2(VkSurfaceCapabilities2KHR *caps) {
+    caps->surfaceCapabilities = FakeSurfaceCaps();
+    for (auto *p = static_cast<VkBaseOutStructure *>(caps->pNext); p; p = p->pNext) {
+        switch (p->sType) {
+        case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR:
+            reinterpret_cast<VkSurfaceProtectedCapabilitiesKHR *>(p)->supportsProtected = VK_FALSE;
+            break;
+        case VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_KHR:
+            reinterpret_cast<VkSharedPresentSurfaceCapabilitiesKHR *>(p)->sharedPresentSupportedUsageFlags = 0;
+            break;
+        case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT: {
+            auto *c = reinterpret_cast<VkSurfacePresentScalingCapabilitiesEXT *>(p);
+            c->supportedPresentScaling = 0;
+            c->supportedPresentGravityX = c->supportedPresentGravityY = 0;
+            c->minScaledImageExtent = c->maxScaledImageExtent = caps->surfaceCapabilities.currentExtent;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_EXT: {
+            auto *c = reinterpret_cast<VkSurfacePresentModeCompatibilityEXT *>(p);
+            const std::vector<VkPresentModeKHR> &m = FakePresentModes();
+            if (!c->pPresentModes) {
+                c->presentModeCount = static_cast<uint32_t>(m.size());
+            } else {
+                c->presentModeCount = std::min(c->presentModeCount, static_cast<uint32_t>(m.size()));
+                std::copy(m.begin(), m.begin() + c->presentModeCount, c->pPresentModes);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
 const std::vector<VkSurfaceFormatKHR> &FakeFormats() {
     static const std::vector<VkSurfaceFormatKHR> f = {
         {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
@@ -402,6 +453,8 @@ struct Swapchain {
     std::vector<VkDeviceMemory> memory;  // fake swapchains own their images
     std::vector<bool> acquired;
     uint32_t next = 0;
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;  // fake: how its presents are paced
+    s2q::PresentTimeline timeline;                      // fake: when its images are shown and free
     std::vector<s2q_pose> pose;
     std::vector<int64_t> pose_time;
     int64_t created_ns = 0;
@@ -829,7 +882,7 @@ VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysic
                                                                         const VkPhysicalDeviceSurfaceInfo2KHR *info,
                                                                         VkSurfaceCapabilities2KHR *caps) {
     if (IsFake(info->surface)) {
-        caps->surfaceCapabilities = FakeSurfaceCaps();
+        FillFakeSurfaceCaps2(caps);
         return VK_SUCCESS;
     }
     return Inst(Key(pd))->GetPhysicalDeviceSurfaceCapabilities2KHR(pd, info, caps);
@@ -881,9 +934,7 @@ VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDev
 VKAPI_ATTR VkResult VKAPI_CALL GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice pd, VkSurfaceKHR surface,
                                                                        uint32_t *count, VkPresentModeKHR *modes) {
     if (IsFake(surface)) {
-        static const std::vector<VkPresentModeKHR> m = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
-                                                        VK_PRESENT_MODE_MAILBOX_KHR};
-        return FillArray<VkPresentModeKHR, VkPresentModeKHR>(count, modes, m,
+        return FillArray<VkPresentModeKHR, VkPresentModeKHR>(count, modes, FakePresentModes(),
                                                              [](VkPresentModeKHR *o, const VkPresentModeKHR &s) { *o = s; });
     }
     return Inst(Key(pd))->GetPhysicalDeviceSurfacePresentModesKHR(pd, surface, count, modes);
@@ -1156,6 +1207,36 @@ VKAPI_ATTR void VKAPI_CALL DestroyFence(VkDevice device, VkFence fence, const Vk
 
 // --- swapchains
 
+// How the headset swapchain paces a present mode on the Quest's vblank
+// clock: like a display's swapchain, or not at all with S2Q_CAPTURE_PACING=0.
+s2q::Pacing PacingFor(VkPresentModeKHR mode) {
+    static const bool off = [] {
+        const char *v = getenv("S2Q_CAPTURE_PACING");
+        return v && (!strcmp(v, "0") || !strcmp(v, "off"));
+    }();
+    if (off) return s2q::Pacing::kImmediate;
+    switch (mode) {
+    case VK_PRESENT_MODE_FIFO_KHR:
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+        return s2q::Pacing::kFifo;
+    case VK_PRESENT_MODE_MAILBOX_KHR:
+        return s2q::Pacing::kMailbox;
+    default:
+        return s2q::Pacing::kImmediate;
+    }
+}
+
+const char *PacingName(s2q::Pacing p) {
+    switch (p) {
+    case s2q::Pacing::kFifo:
+        return "one image per vblank";
+    case s2q::Pacing::kMailbox:
+        return "the newest image at each vblank";
+    default:
+        return "not paced";
+    }
+}
+
 // vrcompositor in extended mode renders into a window the size of the
 // headset; anything else (a mirror window) is left alone.
 bool WantWindowCapture(const VkSwapchainCreateInfoKHR *info) {
@@ -1210,6 +1291,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
     sc->capture = true;
     sc->format = info->imageFormat;
     sc->extent = info->imageExtent;
+    sc->mode = info->presentMode;
     sc->created_ns = Now();
     const uint32_t n = std::max(2u, std::min(4u, info->minImageCount + 1));
     const VkImageFormatListCreateInfo *formats = nullptr;
@@ -1267,6 +1349,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
         sc->memory.push_back(mem);
     }
     sc->acquired.assign(n, false);
+    sc->timeline.Reset(n);
     sc->pose.assign(n, s2q_pose{});
     sc->pose_time.assign(n, 0);
     *out = reinterpret_cast<VkSwapchainKHR>(sc);
@@ -1274,7 +1357,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
         std::lock_guard<std::mutex> lock(g_swapchains_lock);
         g_swapchains[*out] = sc;
     }
-    Log("headset swapchain: %u images, %ux%u, format %d", n, sc->extent.width, sc->extent.height, sc->format);
+    Log("headset swapchain: %u images, %ux%u, format %d, present mode %d (%s)", n, sc->extent.width,
+        sc->extent.height, sc->format, sc->mode, PacingName(PacingFor(sc->mode)));
     return VK_SUCCESS;
 }
 
@@ -1331,25 +1415,46 @@ VkResult SignalAcquire(DeviceData *d, VkSemaphore semaphore, VkFence fence) {
     return d->QueueSubmit(d->internal_queue, semaphore ? 1 : 0, semaphore ? &si : nullptr, fence);
 }
 
-VkResult AcquireFake(Swapchain *sc, VkSemaphore semaphore, VkFence fence, uint32_t *index) {
+// An image of the headset swapchain: the first one in turn that is free, or
+// else the one that is free soonest (off the screen at its vblank), waiting
+// for it up to `timeout`.
+VkResult AcquireFake(Swapchain *sc, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *index) {
     const uint32_t n = static_cast<uint32_t>(sc->images.size());
+    const int64_t start = Now();
+    int64_t soonest = s2q::PresentTimeline::kNever;
+    uint32_t pick = 0;
     for (uint32_t k = 0; k < n; k++) {
         const uint32_t i = (sc->next + k) % n;
-        if (!sc->acquired[i]) {
-            sc->acquired[i] = true;
-            sc->next = (i + 1) % n;
-            *index = i;
-            NoteAcquire(sc, i);
-            return SignalAcquire(sc->dev, semaphore, fence);
+        if (sc->acquired[i]) continue;
+        const int64_t at = sc->timeline.FreeAt(i);
+        if (at < soonest) {
+            soonest = at;
+            pick = i;
         }
+        if (at <= start) break;
     }
-    return VK_NOT_READY;
+    // Every image is acquired, or one is on the screen until the next present:
+    // waiting would never end.
+    if (soonest == s2q::PresentTimeline::kNever) return timeout ? VK_TIMEOUT : VK_NOT_READY;
+    if (soonest > start) {
+        if (!timeout) return VK_NOT_READY;
+        if (static_cast<uint64_t>(soonest - start) > timeout) {
+            SleepUntil(start + static_cast<int64_t>(timeout));
+            return VK_TIMEOUT;
+        }
+        SleepUntil(soonest);
+    }
+    sc->acquired[pick] = true;
+    sc->next = (pick + 1) % n;
+    *index = pick;
+    NoteAcquire(sc, pick);
+    return SignalAcquire(sc->dev, semaphore, fence);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                                                    VkSemaphore semaphore, VkFence fence, uint32_t *index) {
     Swapchain *sc = FindSwapchain(swapchain);
-    if (sc && sc->fake) return AcquireFake(sc, semaphore, fence, index);
+    if (sc && sc->fake) return AcquireFake(sc, timeout, semaphore, fence, index);
     VkResult r = Dev(Key(device))->AcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, index);
     if (sc && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) NoteAcquire(sc, *index);
     return r;
@@ -1358,7 +1463,7 @@ VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainK
 VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *info,
                                                     uint32_t *index) {
     Swapchain *sc = FindSwapchain(info->swapchain);
-    if (sc && sc->fake) return AcquireFake(sc, info->semaphore, info->fence, index);
+    if (sc && sc->fake) return AcquireFake(sc, info->timeout, info->semaphore, info->fence, index);
     VkResult r = Dev(Key(device))->AcquireNextImage2KHR(device, info, index);
     if (sc && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) NoteAcquire(sc, *index);
     return r;
@@ -1377,6 +1482,133 @@ VKAPI_ATTR VkResult VKAPI_CALL GetDeviceGroupSurfacePresentModesKHR(VkDevice dev
         return VK_SUCCESS;
     }
     return Dev(Key(device))->GetDeviceGroupSurfacePresentModesKHR(device, surface, modes);
+}
+
+// What a present's pNext chain says for each of its swapchains: present IDs
+// (VK_KHR_present_id), present fences and present modes
+// (VK_EXT_swapchain_maintenance1).
+struct PresentExtras {
+    const VkPresentIdKHR *ids = nullptr;
+    const VkSwapchainPresentFenceInfoEXT *fences = nullptr;
+    const VkSwapchainPresentModeInfoEXT *modes = nullptr;
+
+    explicit PresentExtras(const VkPresentInfoKHR *info) {
+        for (auto *p = static_cast<const VkBaseInStructure *>(info->pNext); p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
+                ids = reinterpret_cast<const VkPresentIdKHR *>(p);
+            else if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
+                fences = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT *>(p);
+            else if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT)
+                modes = reinterpret_cast<const VkSwapchainPresentModeInfoEXT *>(p);
+        }
+    }
+    uint64_t Id(uint32_t i) const {
+        return ids && ids->pPresentIds && i < ids->swapchainCount ? ids->pPresentIds[i] : 0;
+    }
+    VkFence Fence(uint32_t i) const {
+        return fences && fences->pFences && i < fences->swapchainCount ? fences->pFences[i] : VK_NULL_HANDLE;
+    }
+    bool Mode(uint32_t i, VkPresentModeKHR *mode) const {
+        if (!modes || !modes->pPresentModes || i >= modes->swapchainCount) return false;
+        *mode = modes->pPresentModes[i];
+        return true;
+    }
+};
+
+// A present's pNext chain for some of its swapchains (the positions in
+// `keep`): the per-swapchain arrays cut down to those. Structures the layer
+// doesn't know are left out, since their arrays would no longer line up.
+class SubsetPresentChain {
+public:
+    SubsetPresentChain(const VkPresentInfoKHR *info, const std::vector<uint32_t> &keep) {
+        const uint32_t n = static_cast<uint32_t>(keep.size());
+        for (auto *p = static_cast<const VkBaseInStructure *>(info->pNext); p; p = p->pNext) {
+            switch (p->sType) {
+            case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR:
+                Cut(reinterpret_cast<const VkPresentRegionsKHR *>(p), &regions_, &region_list_, keep, n,
+                    &VkPresentRegionsKHR::pRegions);
+                break;
+            case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+                Cut(reinterpret_cast<const VkPresentIdKHR *>(p), &ids_, &id_list_, keep, n, &VkPresentIdKHR::pPresentIds);
+                break;
+            case VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE:
+                Cut(reinterpret_cast<const VkPresentTimesInfoGOOGLE *>(p), &times_, &time_list_, keep, n,
+                    &VkPresentTimesInfoGOOGLE::pTimes);
+                break;
+            case VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR:
+                Cut(reinterpret_cast<const VkDeviceGroupPresentInfoKHR *>(p), &group_, &mask_list_, keep, n,
+                    &VkDeviceGroupPresentInfoKHR::pDeviceMasks);
+                break;
+            case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT:
+                Cut(reinterpret_cast<const VkSwapchainPresentFenceInfoEXT *>(p), &fences_, &fence_list_, keep, n,
+                    &VkSwapchainPresentFenceInfoEXT::pFences);
+                break;
+            case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT:
+                Cut(reinterpret_cast<const VkSwapchainPresentModeInfoEXT *>(p), &modes_, &mode_list_, keep, n,
+                    &VkSwapchainPresentModeInfoEXT::pPresentModes);
+                break;
+            default:
+                if (!logged_.exchange(true))
+                    Log("present: structure type %d is not passed on with the window swapchains of a present that "
+                        "also shows the headset",
+                        static_cast<int>(p->sType));
+                break;
+            }
+        }
+    }
+    SubsetPresentChain(const SubsetPresentChain &) = delete;
+    SubsetPresentChain &operator=(const SubsetPresentChain &) = delete;
+
+    const void *head() const { return head_; }
+
+private:
+    // Copies `src` into `dst` (once per type), with its array of one entry per
+    // swapchain (`array`; a count of 0 means none) cut down to `keep`.
+    template <typename S, typename E>
+    void Cut(const S *src, S *dst, std::vector<E> *store, const std::vector<uint32_t> &keep, uint32_t n,
+             const E *S::*array) {
+        if (dst->sType) return;
+        *dst = *src;
+        store->clear();
+        if (src->swapchainCount && src->*array) {
+            for (uint32_t i : keep)
+                if (i < src->swapchainCount) store->push_back((src->*array)[i]);
+            dst->swapchainCount = static_cast<uint32_t>(store->size());  // n, unless the caller's array is short
+            dst->*array = store->data();
+        } else {
+            dst->swapchainCount = src->swapchainCount ? n : 0;
+            dst->*array = nullptr;
+        }
+        auto *b = reinterpret_cast<VkBaseOutStructure *>(dst);
+        b->pNext = nullptr;
+        if (tail_) tail_->pNext = b;
+        else head_ = b;
+        tail_ = b;
+    }
+
+    VkPresentRegionsKHR regions_{};
+    std::vector<VkPresentRegionKHR> region_list_;
+    VkPresentIdKHR ids_{};
+    std::vector<uint64_t> id_list_;
+    VkPresentTimesInfoGOOGLE times_{};
+    std::vector<VkPresentTimeGOOGLE> time_list_;
+    VkDeviceGroupPresentInfoKHR group_{};
+    std::vector<uint32_t> mask_list_;
+    VkSwapchainPresentFenceInfoEXT fences_{};
+    std::vector<VkFence> fence_list_;
+    VkSwapchainPresentModeInfoEXT modes_{};
+    std::vector<VkPresentModeKHR> mode_list_;
+    const void *head_ = nullptr;
+    VkBaseOutStructure *tail_ = nullptr;
+    static std::atomic<bool> logged_;
+};
+std::atomic<bool> SubsetPresentChain::logged_{false};
+
+// Signals `fence` once the work submitted to `queue` so far is done.
+void SignalAfterQueue(DeviceData *d, VkQueue queue, QueueInfo *q, VkFence fence) {
+    std::unique_lock<std::mutex> lock;
+    if (q) lock = std::unique_lock<std::mutex>(*q->lock);
+    d->QueueSubmit(queue, 0, nullptr, fence);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
@@ -1461,14 +1693,28 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
         }
     }
 
-    // Release the fake images and pass real ones on.
+    // The headset's images go to its (virtual) screen at their vblank; their
+    // present IDs are shown then, and their present fences signal now that
+    // the queue has done the present's work (the layer waited for it above).
+    // Real images are passed on.
+    const PresentExtras extras(info);
     std::vector<VkSwapchainKHR> real_sc;
     std::vector<uint32_t> real_idx, real_pos;
+    const int64_t now = Now();
+    int64_t period = 0;
+    const int64_t vblank = any_fake ? NextVblank(now, &period) : 0;
     for (uint32_t i = 0; i < info->swapchainCount; i++) {
         Swapchain *sc = FindSwapchain(info->pSwapchains[i]);
         if (sc && sc->fake) {
-            uint32_t index = info->pImageIndices[i];
-            if (index < sc->acquired.size()) sc->acquired[index] = false;
+            const uint32_t index = info->pImageIndices[i];
+            VkPresentModeKHR mode;
+            if (extras.Mode(i, &mode)) sc->mode = mode;
+            if (index < sc->acquired.size()) {
+                sc->acquired[index] = false;
+                const int64_t at = sc->timeline.Present(index, PacingFor(sc->mode), now, vblank, period);
+                sc->timeline.NoteShown(extras.Id(i), at);
+            }
+            if (VkFence f = extras.Fence(i)) SignalAfterQueue(d, queue, q, f);
             if (info->pResults) info->pResults[i] = result;
         } else {
             real_sc.push_back(info->pSwapchains[i]);
@@ -1490,9 +1736,12 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &owner->done;
     }
-    // (pNext structures indexed per swapchain, such as present regions, only
-    // line up when every swapchain is real.)
-    if (any_fake) pi.pNext = nullptr;
+    // Structures with an entry per swapchain, cut down to the real ones.
+    std::unique_ptr<SubsetPresentChain> chain;
+    if (any_fake) {
+        chain.reset(new SubsetPresentChain(info, real_pos));
+        pi.pNext = chain->head();
+    }
     VkResult r;
     {
         std::unique_lock<std::mutex> lock;
@@ -1502,6 +1751,60 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     if (info->pResults)
         for (size_t k = 0; k < real_pos.size(); k++) info->pResults[real_pos[k]] = results[k];
     return result != VK_SUCCESS ? result : r;
+}
+
+// VK_KHR_present_wait: until the present with this ID (or a later one) is on
+// the headset's screen.
+VKAPI_ATTR VkResult VKAPI_CALL WaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t id,
+                                                 uint64_t timeout) {
+    Swapchain *sc = FindSwapchain(swapchain);
+    if (!sc || !sc->fake) return Dev(Key(device))->WaitForPresentKHR(device, swapchain, id, timeout);
+    const int64_t start = Now();
+    const int64_t deadline =
+        timeout >= static_cast<uint64_t>(INT64_MAX - start) ? INT64_MAX : start + static_cast<int64_t>(timeout);
+    const int64_t at = id ? sc->timeline.ShownAt(id, deadline, Now) : start;
+    if (at == s2q::PresentTimeline::kNever) return VK_TIMEOUT;
+    if (at > deadline) {
+        SleepUntil(deadline);
+        return VK_TIMEOUT;
+    }
+    SleepUntil(at);
+    return VK_SUCCESS;
+}
+
+// VK_EXT_swapchain_maintenance1: acquired images given back unpresented.
+VkResult ReleaseImages(PFN_vkReleaseSwapchainImagesEXT next, VkDevice device,
+                       const VkReleaseSwapchainImagesInfoEXT *info) {
+    Swapchain *sc = FindSwapchain(info->swapchain);
+    if (!sc || !sc->fake) return next(device, info);
+    for (uint32_t k = 0; k < info->imageIndexCount; k++) {
+        const uint32_t i = info->pImageIndices[k];
+        if (i < sc->acquired.size()) sc->acquired[i] = false;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ReleaseSwapchainImagesEXT(VkDevice device, const VkReleaseSwapchainImagesInfoEXT *info) {
+    return ReleaseImages(Dev(Key(device))->ReleaseSwapchainImagesEXT, device, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ReleaseSwapchainImagesKHR(VkDevice device, const VkReleaseSwapchainImagesInfoEXT *info) {
+    return ReleaseImages(Dev(Key(device))->ReleaseSwapchainImagesKHR, device, info);
+}
+
+// VK_EXT_hdr_metadata: the headset's panel has no use for it; window
+// swapchains get theirs.
+VKAPI_ATTR void VKAPI_CALL SetHdrMetadataEXT(VkDevice device, uint32_t count, const VkSwapchainKHR *swapchains,
+                                             const VkHdrMetadataEXT *metadata) {
+    std::vector<VkSwapchainKHR> real;
+    std::vector<VkHdrMetadataEXT> meta;
+    for (uint32_t i = 0; i < count; i++) {
+        Swapchain *sc = FindSwapchain(swapchains[i]);
+        if (sc && sc->fake) continue;
+        real.push_back(swapchains[i]);
+        meta.push_back(metadata[i]);
+    }
+    if (!real.empty()) Dev(Key(device))->SetHdrMetadataEXT(device, static_cast<uint32_t>(real.size()), real.data(), meta.data());
 }
 
 // ------------------------------------------------- creation and lookup
@@ -1574,6 +1877,20 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocati
     delete id;
 }
 
+// The global priorities (VK_KHR_global_priority) above normal that the
+// device's queues ask for.
+std::vector<VkDeviceQueueGlobalPriorityCreateInfoKHR *> HighPriorityQueues(const VkDeviceCreateInfo *info) {
+    std::vector<VkDeviceQueueGlobalPriorityCreateInfoKHR *> out;
+    for (uint32_t i = 0; i < info->queueCreateInfoCount; i++) {
+        for (auto *p = static_cast<const VkBaseInStructure *>(info->pQueueCreateInfos[i].pNext); p; p = p->pNext) {
+            if (p->sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR) continue;
+            auto *g = reinterpret_cast<VkDeviceQueueGlobalPriorityCreateInfoKHR *>(const_cast<VkBaseInStructure *>(p));
+            if (g->globalPriority > VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) out.push_back(g);
+        }
+    }
+    return out;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *info,
                                             const VkAllocationCallbacks *alloc, VkDevice *device) {
     InstanceData *id = Inst(Key(phys));
@@ -1612,7 +1929,27 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
     ci.ppEnabledExtensionNames = exts.data();
 
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(id->instance, "vkCreateDevice"));
+    VkLayerDeviceLink *const below = link->u.pLayerInfo;
     VkResult r = create(phys, &ci, alloc, device);
+    if (id->active && (r == VK_ERROR_NOT_PERMITTED_KHR || r == VK_ERROR_INITIALIZATION_FAILED)) {
+        // On the Frame the compositor may have the privilege a high-priority
+        // GPU queue needs; here it has not. Ask for a normal one instead (the
+        // caller's structures are restored afterwards).
+        std::vector<VkDeviceQueueGlobalPriorityCreateInfoKHR *> high = HighPriorityQueues(info);
+        if (!high.empty()) {
+            std::vector<VkQueueGlobalPriorityKHR> asked;
+            for (auto *g : high) {
+                asked.push_back(g->globalPriority);
+                g->globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+            }
+            link->u.pLayerInfo = below;  // the layers below moved it along
+            const VkResult first = r;
+            r = create(phys, &ci, alloc, device);
+            for (size_t k = 0; k < high.size(); k++) high[k]->globalPriority = asked[k];
+            Log("vkCreateDevice failed (%d) with a queue of priority %d; at normal priority: %s", first, asked[0],
+                r == VK_SUCCESS ? "created" : "failed too");
+        }
+    }
     if (r != VK_SUCCESS) return r;
 
     auto *d = new DeviceData;
@@ -1669,6 +2006,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice phys, const VkDevic
     LOAD_D(QueuePresentKHR);
     LOAD_D(GetSwapchainStatusKHR);
     LOAD_D(GetDeviceGroupSurfacePresentModesKHR);
+    LOAD_D(WaitForPresentKHR);
+    LOAD_D(ReleaseSwapchainImagesEXT);
+    LOAD_D(SetHdrMetadataEXT);
+    d->ReleaseSwapchainImagesKHR =
+        reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(gdpa(*device, "vkReleaseSwapchainImagesKHR"));
 #undef LOAD_D
 
     // The queue the layer uses to signal acquires on the headset swapchain.
@@ -1768,7 +2110,34 @@ PFN_vkVoidFunction DeviceHook(const char *name_) {
     HOOK(GetFenceStatus);
     HOOK(ResetFences);
     HOOK(DestroyFence);
+    HOOK(WaitForPresentKHR);
+    HOOK(ReleaseSwapchainImagesEXT);
+    HOOK(ReleaseSwapchainImagesKHR);
+    HOOK(SetHdrMetadataEXT);
     return nullptr;
+}
+
+// Whether `n` is a device function the next layer or the driver may not have:
+// those are hooked only through vkGetDeviceProcAddr, and only where it has
+// them. If so, and `d` is given, `*has` says whether it does.
+bool Optional(const char *n, const DeviceData *d = nullptr, bool *has = nullptr) {
+#define S2Q_OPTIONAL(name)                      \
+    if (!strcmp(n, "vk" #name)) {               \
+        if (d && has) *has = d->name != nullptr; \
+        return true;                            \
+    }
+    S2Q_OPTIONAL(QueueSubmit2)
+    S2Q_OPTIONAL(QueueSubmit2KHR)
+    S2Q_OPTIONAL(AcquireNextImage2KHR)
+    S2Q_OPTIONAL(GetSwapchainStatusKHR)
+    S2Q_OPTIONAL(GetDeviceQueue2)
+    S2Q_OPTIONAL(GetDeviceGroupSurfacePresentModesKHR)
+    S2Q_OPTIONAL(WaitForPresentKHR)
+    S2Q_OPTIONAL(ReleaseSwapchainImagesEXT)
+    S2Q_OPTIONAL(ReleaseSwapchainImagesKHR)
+    S2Q_OPTIONAL(SetHdrMetadataEXT)
+#undef S2Q_OPTIONAL
+    return false;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *name_) {
@@ -1779,13 +2148,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     if (d->inst->active) {
         if (PFN_vkVoidFunction f = DeviceHook(name_)) {
             // Only hook what the next layer or driver has (or what we provide).
-            if (!strcmp(name_, "vkQueueSubmit2") && !d->QueueSubmit2) return d->next_gdpa(device, name_);
-            if (!strcmp(name_, "vkQueueSubmit2KHR") && !d->QueueSubmit2KHR) return d->next_gdpa(device, name_);
-            if (!strcmp(name_, "vkAcquireNextImage2KHR") && !d->AcquireNextImage2KHR) return nullptr;
-            if (!strcmp(name_, "vkGetSwapchainStatusKHR") && !d->GetSwapchainStatusKHR) return nullptr;
-            if (!strcmp(name_, "vkGetDeviceQueue2") && !d->GetDeviceQueue2) return nullptr;
-            if (!strcmp(name_, "vkGetDeviceGroupSurfacePresentModesKHR") && !d->GetDeviceGroupSurfacePresentModesKHR)
-                return nullptr;
+            bool has = true;
+            if (Optional(name_, d, &has) && !has) return d->next_gdpa(device, name_);
             return f;
         }
     }
@@ -1830,12 +2194,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
         if (PFN_vkVoidFunction f = InstanceHook(name_)) return f;
         // Device functions whose driver entry point may be missing are only
         // hooked through vkGetDeviceProcAddr, which checks.
-        static const char *const kOptional[] = {"vkQueueSubmit2", "vkQueueSubmit2KHR", "vkAcquireNextImage2KHR",
-                                                "vkGetSwapchainStatusKHR", "vkGetDeviceQueue2",
-                                                "vkGetDeviceGroupSurfacePresentModesKHR"};
-        bool optional = false;
-        for (const char *o : kOptional) optional |= !strcmp(name_, o);
-        if (!optional)
+        if (!Optional(name_))
             if (PFN_vkVoidFunction f = DeviceHook(name_)) return f;
     }
     return id->next_gipa(instance, name_);

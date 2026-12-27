@@ -49,6 +49,10 @@ Each milestone ends with something that can be checked on a headset.
       [ARCHITECTURE.md#frames](ARCHITECTURE.md#frames)): virtual direct-mode
       display, layer-owned swapchains, copy to frame slots on present,
       window capture for extended mode, emulated vblank. Tested on lavapipe.
+- [x] Presents on the virtual display paced like a display's swapchain (FIFO
+      one image per vblank), with present IDs and waits, present fences,
+      image release and HDR metadata handled by the layer. A refused
+      high-priority queue is retried at normal priority.
 - [x] Stand-in DRM/KMS device for `vrcompositor` and `vrserver`
       (`libs2q_drm.so`, see
       [ARCHITECTURE.md#the-stand-in-display](ARCHITECTURE.md#the-stand-in-display)):
@@ -60,6 +64,9 @@ Each milestone ends with something that can be checked on a headset.
       flips framebuffers itself, capture them from the stand-in's CRTC.
 - [ ] Frame pacing to the host's `xrWaitFrame` (vblank already follows the
       host's display clock). Report vsync timing to SteamVR.
+- [ ] Copy frames off the compositor's thread: a present waits for the GPU
+      and copies the frame before it returns, which a real display's present
+      doesn't.
 - [ ] Check sRGB handling and eye order in a test scene.
 - [ ] The SteamVR dashboard and Steam library are visible and usable.
 

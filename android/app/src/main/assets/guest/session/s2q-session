@@ -58,6 +58,10 @@ if [ -f "$CONF" ]; then
     # shellcheck disable=SC1090
     . "$CONF"
 fi
+# The capture layer and the stand-in display read theirs (S2Q_CAPTURE_*,
+# S2Q_DRM_*) in SteamVR's processes, so every setting goes into the
+# environment, not only into this script.
+for v in $(compgen -v S2Q_); do export "$v"; done
 
 # ----------------------------------------------------------------------- GPU
 # Horizon OS exposes the Adreno GPU through KGSL, not the msm DRM driver the

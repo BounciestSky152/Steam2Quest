@@ -265,6 +265,7 @@ S2Q_BRIDGE_WAIT=300              # seconds to wait for the headset view
 S2Q_CAPTURE=0                    # don't install the compositor capture layer
 S2Q_CAPTURE_PROCESS=vrcompositor # the process the layer acts in ("*": any)
 S2Q_CAPTURE_WINDOWS=1            # capture window swapchains of any size (0: none)
+S2Q_CAPTURE_PACING=0             # don't hold the headset's FIFO presents to its refresh rate
 S2Q_DRM=0                        # don't preload the stand-in display into SteamVR
 S2Q_DRM_PRELOAD=global           # also preload it through the guest's /etc/ld.so.preload (see below)
 S2Q_DRM_PROCESS=vrcompositor     # the processes it acts in (default vrcompositor,vrserver; "*": any)
@@ -296,9 +297,19 @@ adb shell run-as io.github.bounciestsky152.steam2quest rm -f files/home/.config/
 
 Stop and start the session for a change to apply.
 
+The session puts every `S2Q_` setting into the environment of what it
+starts, so the capture layer and the stand-in display see theirs. Up to build
+bc2dd67 it did not, and settings those two read (`S2Q_CAPTURE_PROCESS`,
+`S2Q_CAPTURE_WINDOWS`, `S2Q_DRM_PROCESS`, `S2Q_DRM_CONNECTOR`,
+`S2Q_DRM_DRIVER`) had no effect from `session.conf`. The
+`vrcompositor environment:` line shows the ones vrcompositor got.
+
 The capture layer logs to `files/logs/capture.log` (`/var/log/steam2quest`
-in the guest), next to `session.log`. The stand-in display logs to
-`files/logs/drm.log`. That file starts empty at each session.
+in the guest), next to `session.log`. Its `headset swapchain:` line gives the
+present mode vrcompositor chose and how the layer paces it: `one image per
+vblank` (FIFO, as the Frame's panels would), `the newest image at each vblank`
+(mailbox) or `not paced`. The stand-in display logs to `files/logs/drm.log`.
+That file starts empty at each session.
 
 The session preloads the stand-in display through the environment
 (`LD_PRELOAD`) of the SteamVR tools it starts. If `vrcompositor environment:`
