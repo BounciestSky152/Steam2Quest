@@ -122,6 +122,10 @@ jobs:
           aarch64-linux-gnu-strip "$probe"
           file "$probe" | grep 'ARM aarch64' | grep -q 'dynamically linked'
           echo "probe's glibc needed: $(aarch64-linux-gnu-objdump -T "$probe" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
+          # The environment check runs whatever the guest's C library is.
+          check=build/layer-arm64/layer/bin/s2q-env-check
+          aarch64-linux-gnu-strip "$check"
+          file "$check" | grep 'ARM aarch64' | grep -q 'statically linked'
 
       - uses: actions/upload-artifact@v7
         with:
@@ -227,7 +231,7 @@ jobs:
           cmake -S bridge -B build/bridge -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_STATIC_TOOLS=ON
           cmake --build build/bridge
           cmake -S layer -B build/layer-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DS2Q_LAYER_TESTS=OFF
-          cmake --build build/layer-host --target s2q_drm s2q-drm-probe s2q_crash s2q-crash-test
+          cmake --build build/layer-host --target s2q_drm s2q-drm-probe s2q_crash s2q-crash-test s2q-env-check
           android/proot/make-test-rootfs.sh build/test-rootfs build/bridge/s2q-bridge-probe
           # For the launch path test: the same with a dynamically linked
           # vrcompositor (s2q-drm-probe), in which the stand-in display loads.
@@ -389,7 +393,7 @@ jobs:
                    assets/guest/bin/s2q-bridge-probe assets/guest/session/s2q-session \
                    assets/guest/layer/libVkLayer_s2q_capture.so assets/guest/layer/VkLayer_s2q_capture.json \
                    assets/guest/layer/libs2q_drm.so assets/guest/layer/bin/s2q-drm-probe \
-                   assets/guest/layer/libs2q_crash.so \
+                   assets/guest/layer/libs2q_crash.so assets/guest/layer/bin/s2q-env-check \
                    ${{ needs.turnip.result == 'success' && 'assets/guest/mesa/lib/libvulkan_freedreno.so' || '' }}; do
             unzip -l "$apk" | grep -q " $f\$" || { echo "missing from the APK: $f"; exit 1; }
           done
@@ -430,6 +434,13 @@ jobs:
           name: test-bundle-x86_64
           path: build
 
+      # What works in the guest, built for the emulator's CPU (the APK's is
+      # the Quest's).
+      - name: Build the environment check (x86_64)
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -static -pthread -o build/s2q-env-check layer/src/env_check.c
+          file build/s2q-env-check | grep -q 'statically linked'
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -446,4 +457,4 @@ jobs:
           disk-size: 6G   # the installer wants the tree plus 2 GiB free
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           disable-animations: true
-          script: bash android/e2e/emulator-e2e.sh build/apk/app-debug.apk build/test-bundle.tar.gz
+          script: bash android/e2e/emulator-e2e.sh build/apk/app-debug.apk build/test-bundle.tar.gz build/s2q-env-check

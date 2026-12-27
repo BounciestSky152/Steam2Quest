@@ -24,8 +24,8 @@ import kotlin.test.fail
  *   S2Q_TEST_ROOTFS  a rootfs from make-test-rootfs.sh --compositor s2q-drm-probe
  *   S2Q_TEST_TOOLS   directory with static `s2q-bridge-sim` and `s2q-bridge-probe`
  *   S2Q_TEST_LAYER   the layer build's output directory, with `libs2q_drm.so`,
- *                    `libs2q_crash.so`, `bin/s2q-drm-probe` and
- *                    `bin/s2q-crash-test` for the host
+ *                    `libs2q_crash.so`, `bin/s2q-drm-probe`, `bin/s2q-crash-test`
+ *                    and `bin/s2q-env-check` for the host
  * Skipped otherwise.
  */
 class ProotIntegrationTest {
@@ -88,6 +88,22 @@ class ProotIntegrationTest {
         assertTrue((checks["crashframes"]?.toIntOrNull() ?: 0) >= 6, "CHECK crashframes\n$log")
         check("nounwind", "139")
         assertTrue((checks["nounwindrecords"]?.toIntOrNull() ?: 0) >= 4, "CHECK nounwindrecords\n$log")
+        // The environment check, under PRoot and its System V IPC emulation:
+        // shared memory that another process attaches, as an X server does.
+        check("envexit", "0")
+        for (c in listOf("sysv_shm", "sysv_sem", "sysv_msg", "posix_shm", "memfd", "eventfd", "epoll", "unix_socket")) {
+            check("env_$c", "ok")
+        }
+        check("sysvshared", "1")
+        // The /proc stand-ins, read through PRoot's binds over the host's files.
+        check("procversion", "1")
+        check("btime", "${STAND_IN_FACTS.nowSeconds - 1000}")
+        check("cpus", "${STAND_IN_FACTS.cpus}")
+        check("uptime", "1000.00")
+        check("caplastcap", "40")
+        // The session's own run of it, at its start.
+        assertTrue(Regex("""guest environment: \d+ of \d+ work.* \(env-check\.txt has each\)""").containsMatchIn(log), log)
+        assertTrue(Files.readString(layout.logs.resolve("env-check.txt")).contains(Regex("""(?m)^sysv-shm +ok """)))
         check("done", "yes")
         assertTrue("DANGER-health-check-ran" !in log, "the health check ran\n$log")
         // The session script's own bridge check, before the session command.
@@ -188,11 +204,10 @@ class ProotIntegrationTest {
         layout.overlay.resolve("bin/s2q-bridge-probe").toFile().setExecutable(true)
         // The stand-in display and the crash reporter, built for the host.
         Files.createDirectories(layout.overlay.resolve("layer/bin"))
-        for (f in listOf("libs2q_drm.so", "libs2q_crash.so", "bin/s2q-drm-probe", "bin/s2q-crash-test")) {
+        for (f in listOf("libs2q_drm.so", "libs2q_crash.so", "bin/s2q-drm-probe", "bin/s2q-crash-test", "bin/s2q-env-check")) {
             Files.copy(Paths.get(layerDir!!, f), layout.overlay.resolve("layer/$f"))
+            if (f.startsWith("bin/")) layout.overlay.resolve("layer/$f").toFile().setExecutable(true)
         }
-        layout.overlay.resolve("layer/bin/s2q-drm-probe").toFile().setExecutable(true)
-        layout.overlay.resolve("layer/bin/s2q-crash-test").toFile().setExecutable(true)
         return layout
     }
 
@@ -224,9 +239,17 @@ class ProotIntegrationTest {
             ?: fail("the simulator did not say how many frames it received:\n$log")
     }
 
-    /** Runs the session script as the app launches it; returns its output and exit status. */
+    /**
+     * Runs the session script as the app launches it (GuestSession): with
+     * PRoot's switches from session.conf, and stand-ins for the /proc files,
+     * here for every one of them, as on a Quest that hides them all. Returns
+     * its output and exit status.
+     */
     private fun runSession(layout: RuntimeLayout): Pair<String, Int> {
-        val launch = ProotCommand.build(layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"))
+        val options = ProotOptions.fromSessionConf(layout.sessionConf)
+        val standIns = ProcStandIns.prepare(layout.procStandIns, STAND_IN_FACTS) { false }
+        val launch = ProotCommand.build(layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"),
+            extraBinds = standIns, options = options)
         val pb = ProcessBuilder(launch.argv).directory(layout.base.toFile()).redirectErrorStream(true)
         pb.environment().putAll(launch.env)
         pb.environment()["S2Q_TEST_LEAK"] = "host-only"   // must not reach the guest
@@ -259,6 +282,10 @@ class ProotIntegrationTest {
     }
 
     companion object {
+        /** What the /proc stand-ins say; 3 CPUs, unlike any runner. */
+        private val STAND_IN_FACTS = ProcStandIns.Facts(
+            cpus = 3, uptimeSeconds = 1000.0, nowSeconds = 1_800_000_000, kernelRelease = "5.10.0-s2q-test")
+
         /** Runs as the session command, inside the guest. */
         private val SELFTEST = """
             #!/bin/sh
@@ -291,6 +318,19 @@ class ProotIntegrationTest {
             echo "CHECK nounwind=${'$'}?"
             cat ${'$'}crashes
             echo "CHECK nounwindrecords=${'$'}(grep -c '     0x.*s2q-crash-test+0x' ${'$'}crashes)"
+            env_check=/tmp/env-check.txt
+            /opt/steam2quest/layer/bin/s2q-env-check > ${'$'}env_check
+            echo "CHECK envexit=${'$'}?"
+            cat ${'$'}env_check
+            for c in sysv-shm sysv-sem sysv-msg posix-shm memfd eventfd epoll unix-socket; do
+                echo "CHECK env_${'$'}(echo ${'$'}c | tr - _)=${'$'}(awk -v c=${'$'}c '${'$'}1 == c { print ${'$'}2 }' ${'$'}env_check)"
+            done
+            echo "CHECK sysvshared=${'$'}(grep -c '^sysv-shm  *ok (shared with another process)${'$'}' ${'$'}env_check)"
+            echo "CHECK procversion=${'$'}(grep -c 'Steam2Quest: a stand-in' /proc/version)"
+            echo "CHECK btime=${'$'}(awk '${'$'}1 == "btime" { print ${'$'}2 }' /proc/stat)"
+            echo "CHECK cpus=${'$'}(grep -c '^cpu[0-9]' /proc/stat)"
+            echo "CHECK uptime=${'$'}(cut -d' ' -f1 /proc/uptime)"
+            echo "CHECK caplastcap=${'$'}(cat /proc/sys/kernel/cap_last_cap)"
             sleep 3  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
             echo "CHECK done=yes"
         """.trimIndent() + "\n"

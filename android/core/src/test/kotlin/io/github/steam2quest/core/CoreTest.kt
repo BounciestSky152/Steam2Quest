@@ -262,6 +262,92 @@ class CoreTest {
         assertTrue("S2Q_BRIDGE_SOCKET=/run/steam2quest/bridge.sock" in a)
         assertEquals(listOf("/bin/bash", "/opt/steam2quest/session/s2q-session"), a.takeLast(2))
         assertEquals(layout.prootLoader.toString(), launch.env["PROOT_LOADER"])
+        // PRoot emulates System V IPC unless turned off.
+        assertTrue("--sysvipc" in a && a.indexOf("--sysvipc") < a.indexOf("-r"))
+        val off = ProotCommand.build(layout, listOf("/bin/true"), options = ProotOptions(sysvipc = false)).argv
+        assertFalse("--sysvipc" in off)
+    }
+
+    @Test
+    fun readsSessionConfLikeAShell() {
+        val conf = """
+            # Steam2Quest overrides
+            S2Q_PROOT_SYSVIPC=0   # off for now
+            export S2Q_CAPTURE_DUMP="1"
+            S2Q_TEST_PICTURE='1'
+            S2Q_BRIDGE_WAIT=30;
+            S2Q_FROM_ELSEWHERE=${'$'}HOME/x
+            S2Q_UNTERMINATED="oops
+              S2Q_INDENTED=yes
+            not an assignment
+            S2Q_TWICE=1
+            S2Q_TWICE=2
+        """.trimIndent().replace("\n", "\r\n")
+        val v = SessionConf.parse(conf)
+        assertEquals("0", v["S2Q_PROOT_SYSVIPC"])
+        assertEquals("1", v["S2Q_CAPTURE_DUMP"])
+        assertEquals("1", v["S2Q_TEST_PICTURE"])
+        assertEquals("30", v["S2Q_BRIDGE_WAIT"])
+        assertNull(v["S2Q_FROM_ELSEWHERE"])  // not a plain value
+        assertNull(v["S2Q_UNTERMINATED"])
+        assertEquals("yes", v["S2Q_INDENTED"])
+        assertEquals("2", v["S2Q_TWICE"])
+        assertEquals(setOf("S2Q_PROOT_SYSVIPC", "S2Q_CAPTURE_DUMP", "S2Q_TEST_PICTURE", "S2Q_BRIDGE_WAIT",
+            "S2Q_INDENTED", "S2Q_TWICE"), v.keys)
+
+        // PRoot's switches come from the same file, on unless set to 0.
+        assertEquals(ProotOptions(), ProotOptions.fromSessionConf(layout.sessionConf))  // no file
+        Files.createDirectories(layout.sessionConf.parent)
+        Files.write(layout.sessionConf, "S2Q_PROOT_SYSVIPC=0\nS2Q_PROOT_PROC=1\n".toByteArray())
+        assertEquals(ProotOptions(sysvipc = false, procStandIns = true), ProotOptions.fromSessionConf(layout.sessionConf))
+        Files.write(layout.sessionConf, "S2Q_PROOT_PROC=0\n".toByteArray())
+        assertEquals(ProotOptions(sysvipc = true, procStandIns = false), ProotOptions.fromSessionConf(layout.sessionConf))
+    }
+
+    @Test
+    fun writesStandInsForTheProcFilesAndroidHides() {
+        val facts = ProcStandIns.Facts(cpus = 6, uptimeSeconds = 1000.0, nowSeconds = 1_800_000_000,
+            kernelRelease = "5.10.205-android12-9-gabcdef", memFreeKb = 400_000)
+        // Only the ones that can't be read get one.
+        val hidden = setOf("/proc/stat", "/proc/version")
+        val binds = ProcStandIns.prepare(layout.procStandIns, facts) { it !in hidden }
+        assertEquals(hidden, binds.map { it.guest }.toSet())
+        for (b in binds) {
+            assertTrue(b.host.startsWith(layout.procStandIns.toString()), b.host)
+            assertEquals(ProcStandIns.content(b.guest, facts), String(Files.readAllBytes(java.nio.file.Paths.get(b.host))))
+        }
+        assertFalse(Files.list(layout.procStandIns).use { s -> s.anyMatch { it.toString().endsWith(".part") } })
+
+        val stat = ProcStandIns.content("/proc/stat", facts).lines()
+        assertEquals(1 + 6, stat.count { it.startsWith("cpu") })
+        // 1000 s of 100 ticks, 10% user, 5% system, 85% idle; the total line adds the CPUs up.
+        assertEquals("cpu0 10000 0 5000 85000 0 0 0 0 0 0", stat[1])
+        assertEquals("cpu  60000 0 30000 510000 0 0 0 0 0 0", stat[0])
+        assertTrue("btime 1799999000" in stat)
+        assertEquals("1000.00 5100.00\n", ProcStandIns.content("/proc/uptime", facts))
+        assertTrue(ProcStandIns.content("/proc/version", facts).startsWith("Linux version 5.10.205-android12-9-gabcdef "))
+        assertTrue("nr_free_pages 100000" in ProcStandIns.content("/proc/vmstat", facts).lines())
+        assertEquals("40\n", ProcStandIns.content("/proc/sys/kernel/cap_last_cap", facts))
+        assertEquals(37, ProcStandIns.capLastCap("4.19.157"))
+        assertEquals(39, ProcStandIns.capLastCap("5.8.1"))
+        assertEquals(40, ProcStandIns.capLastCap("6.1.0"))
+        assertEquals(40, ProcStandIns.capLastCap("unknown"))
+        val load = ProcStandIns.content("/proc/loadavg", facts).trim().split(' ')
+        assertEquals(5, load.size)
+
+        // Every file can be read: nothing to stand in for.
+        assertEquals(emptyList(), ProcStandIns.prepare(tmp.resolve("none"), facts) { true })
+        assertFalse(Files.exists(tmp.resolve("none")))
+        // All of them, through the PRoot command.
+        val all = ProcStandIns.prepare(layout.procStandIns, facts) { false }
+        assertEquals(ProcStandIns.FILES, all.map { it.guest })
+        val a = ProotCommand.build(layout, listOf("/bin/true"), extraBinds = all).argv
+        assertTrue("${layout.procStandIns.resolve("sys_kernel_cap_last_cap")}:/proc/sys/kernel/cap_last_cap" in a)
+
+        val meminfo = tmp.resolve("meminfo")
+        Files.write(meminfo, "MemTotal:        8000000 kB\nMemFree:          123456 kB\n".toByteArray())
+        assertEquals(123456, ProcStandIns.memFreeKb(meminfo))
+        assertEquals(0, ProcStandIns.memFreeKb(tmp.resolve("missing")))
     }
 
     @Test

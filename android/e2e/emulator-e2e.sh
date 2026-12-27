@@ -9,13 +9,16 @@
 # nativeLibraryDir under SELinux, its loader, Android's seccomp filter, the
 # installer on device storage, the foreground service and the session log.
 #
-# Usage: emulator-e2e.sh APK BUNDLE     (adb must see one booted device)
+# Usage: emulator-e2e.sh APK BUNDLE [ENV_CHECK]     (adb must see one booted device)
+#   ENV_CHECK: s2q-env-check built for the emulator's CPU, which the guest
+#   runs to say what works there (the APK's is for the Quest's).
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 apk=${1:?usage: emulator-e2e.sh APK BUNDLE}
 bundle=${2:?usage: emulator-e2e.sh APK BUNDLE}
+env_check=${3:-}
 pkg=io.github.bounciestsky152.steam2quest
 activity=$pkg/io.github.steam2quest.MainActivity   # the code's namespace differs from the app id
 exec 3>&1 4>&2   # fail() also reports from inside wait_until, whose output is discarded
@@ -94,11 +97,23 @@ touch /dev/shm/s2q && echo "CHECK shm=ok"
 echo x > /var/log/steam2quest/e2e.txt && echo "CHECK logs=ok"
 echo "CHECK proc=$(cat /proc/self/status | grep -c '^Pid:')"
 echo "CHECK kernel=$(uname -m)"
+echo "CHECK procstat=$(grep -c '^cpu[0-9]' /proc/stat)"
+echo "CHECK btime=$(awk '$1 == "btime" { print $2 }' /proc/stat)"
+if [ -x /home/steamos/s2q-env-check ]; then
+    /home/steamos/s2q-env-check > /tmp/env-check.txt
+    echo "CHECK envexit=$?"
+    sed 's/^/[env-check] /' /tmp/env-check.txt
+    for c in sysv-shm posix-shm memfd /proc/stat; do
+        echo "CHECK env_$(echo "$c" | tr -c 'a-z\n' _)=$(awk -v c="$c" '$1 == c { print $2 }' /tmp/env-check.txt)"
+    done
+    echo "CHECK sysvshared=$(grep -c '^sysv-shm  *ok (shared with another process)$' /tmp/env-check.txt)"
+fi
 /usr/bin/s2q-bridge-probe --timeout 1 >/dev/null 2>&1; echo "CHECK probe_without_bridge=$?"
 sleep 4  # time for the session's vrcompositor probe (S2Q_PROBE_DELAY=1)
 echo "CHECK done=yes"
 EOF
 put "$work/selftest" files/home/selftest 755
+if [ -n "$env_check" ]; then put "$env_check" files/home/s2q-env-check 755; fi
 start --ez s2q.start_guest true
 wait_until 180 "the session to finish" sh -c "adb shell run-as $pkg cat files/logs/session.log | grep -q 'session exited with status'"
 
@@ -131,6 +146,30 @@ printf '%s\n' "$log" | grep -q 'vrcompositor loaded: capture layer no; Vulkan dr
 printf '%s\n' "$log" | grep -q 'vrcompositor environment: .*XDG_RUNTIME_DIR=/run/user/1000' || fail "vrcompositor's environment was not read"
 printf '%s\n' "$log" | grep -q 'processes in this app: [1-9]' || fail "the processes were not counted"
 echo "ok: probes ($(printf '%s\n' "$log" | sed -n 's/.*processes in this app: \([0-9]*\) (with vrcompositor).*/\1/p' | head -n1) processes with vrcompositor)"
+# PRoot emulates System V IPC, and the guest gets stand-ins for the /proc
+# files that Android keeps from apps (/proc/stat since Android 8): it reads
+# the very file the app wrote.
+prootline=$(printf '%s\n' "$log" | grep -m1 '^PRoot: ' || true)
+[ -n "$prootline" ] || fail "the session log has no 'PRoot:' line"
+echo "ok: $prootline"
+case $prootline in *"System V IPC emulated"*) ;; *) fail "PRoot doesn't emulate System V IPC" ;; esac
+case $prootline in *"/proc/stat "*) ;; *) fail "no stand-in for /proc/stat" ;; esac
+procstat=$(printf '%s\n' "$log" | sed -n 's/^CHECK procstat=//p' | head -n1)
+[ "${procstat:-0}" -ge 1 ] || fail "the guest's /proc/stat has no CPU lines"
+check btime "$(as_app cat files/proc/stat | tr -d '\r' | awk '$1 == "btime" { print $2 }')"
+# What works in the guest under Android's seccomp filter and SELinux.
+if [ -n "$env_check" ]; then
+    check envexit 0
+    check env_sysv_shm ok
+    check sysvshared 1
+    check env_posix_shm ok
+    check env_memfd ok
+    check env__proc_stat ok
+    echo "ok: guest environment: $(printf '%s\n' "$log" | sed -n 's/^\[env-check\] summary: //p' | head -n1)"
+fi
+# The session's own check is the Quest's build, so here it may not run; the
+# session goes on either way.
+printf '%s\n' "$log" | grep -q 'guest environment: ' || fail "the session didn't check the guest's environment"
 printf '%s\n' "$log" | grep -q 'session exited with status 0' || fail "session did not exit cleanly"
 build=$(printf '%s\n' "$log" | sed -n 's/.*starting session (build \([^)]*\)).*/\1/p' | tail -n1)
 [ -n "$build" ] || fail "the session log does not say which build ran"

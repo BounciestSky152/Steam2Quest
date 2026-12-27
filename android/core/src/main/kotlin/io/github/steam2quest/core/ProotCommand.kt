@@ -13,6 +13,71 @@ data class Bind(val host: String, val guest: String) {
 data class Launch(val argv: List<String>, val env: Map<String, String>)
 
 /**
+ * PRoot's own switches. They apply before the guest starts, so the session's
+ * overrides file (session.conf, which the guest's session script sources)
+ * is read for them here too: `S2Q_PROOT_SYSVIPC=0` and `S2Q_PROOT_PROC=0`
+ * turn them off.
+ */
+data class ProotOptions(
+    /** PRoot emulates System V IPC (shared memory, semaphores, message queues), which Android's kernel lacks. */
+    val sysvipc: Boolean = true,
+    /** Stand-ins for the /proc files Android keeps from apps (see [ProcStandIns]). */
+    val procStandIns: Boolean = true,
+) {
+    companion object {
+        fun fromSessionConf(conf: Path): ProotOptions {
+            val values = SessionConf.read(conf)
+            return ProotOptions(
+                sysvipc = values["S2Q_PROOT_SYSVIPC"] != "0",
+                procStandIns = values["S2Q_PROOT_PROC"] != "0",
+            )
+        }
+    }
+}
+
+/**
+ * The simple assignments in a shell file such as session.conf
+ * (`NAME=value`, `export NAME="value"`), as a shell would leave them; other
+ * lines are skipped. The last assignment of a name counts.
+ */
+object SessionConf {
+    private val ASSIGNMENT = Regex("""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$""")
+
+    fun read(conf: Path): Map<String, String> {
+        val text = try {
+            String(Files.readAllBytes(conf), Charsets.UTF_8)
+        } catch (e: Exception) {
+            return emptyMap()
+        }
+        return parse(text)
+    }
+
+    fun parse(text: String): Map<String, String> {
+        val values = LinkedHashMap<String, String>()
+        for (line in text.split('\n')) {
+            val m = ASSIGNMENT.matchEntire(line.trimEnd('\r')) ?: continue
+            values[m.groupValues[1]] = value(m.groupValues[2]) ?: continue
+        }
+        return values
+    }
+
+    /** The value a shell assigns for [raw], the text after '='; null if it isn't a plain one. */
+    private fun value(raw: String): String? {
+        if (raw.startsWith("'")) {
+            val end = raw.indexOf('\'', 1)
+            return if (end > 0) raw.substring(1, end) else null
+        }
+        if (raw.startsWith("\"")) {
+            val end = raw.indexOf('"', 1)
+            return if (end > 0) raw.substring(1, end) else null
+        }
+        // Unquoted: up to a blank (a comment may follow) or the end.
+        val v = raw.takeWhile { !it.isWhitespace() && it != ';' }
+        return if ('$' in v || '`' in v) null else v
+    }
+}
+
+/**
  * Builds the PRoot command line that runs a program inside the Steam Frame
  * userland as the `steamos` user (uid/gid 1000).
  */
@@ -53,6 +118,7 @@ object ProotCommand {
         guestArgv: List<String>,
         guestEnv: Map<String, String> = defaultGuestEnv(),
         extraBinds: List<Bind> = emptyList(),
+        options: ProotOptions = ProotOptions(),
     ): Launch {
         require(guestArgv.isNotEmpty()) { "no guest command" }
         val binds = mutableListOf(
@@ -80,6 +146,9 @@ object ProotCommand {
             layout.proot.toString(),
             "--kill-on-exit",
             "--link2symlink",   // Android refuses hard links in app storage
+        )
+        if (options.sysvipc) argv += "--sysvipc"
+        argv += listOf(
             "-r", layout.rootfs.toString(),
             "-i", "$GUEST_UID:$GUEST_UID",
             "-w", GUEST_HOME,

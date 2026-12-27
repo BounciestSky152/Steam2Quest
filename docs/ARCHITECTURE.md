@@ -65,6 +65,21 @@ API 29+. So PRoot ships as `lib/arm64-v8a/libproot.so` and
 (`useLegacyPackaging = true`). That is the only place an app may exec from.
 Guest programs are never exec'd directly: PRoot's loader maps them.
 
+The rest of what desktop programs expect and an Android app doesn't have:
+- **System V IPC.** Android's kernel is built without it. PRoot emulates
+  shared memory, semaphores and message queues (`--sysvipc`), with one
+  namespace for the whole session, so an X server attaches its clients'
+  MIT-SHM segments.
+- **Some of `/proc`.** SELinux keeps `/proc/stat` and a few others from
+  apps. Before each start, `ProcStandIns` writes a stand-in for each one the
+  app can't read: CPU lines, boot time and kernel release for this device.
+  PRoot binds them over the real ones; the ones it can read stay real.
+- **What else works** is for `s2q-env-check` to say: at each start it tries
+  the system calls, devices and files SteamVR and Steam use, and writes
+  `env-check.txt`.
+
+Termux's distribution launcher does the first two the same way.
+
 Android 12 and newer can kill an app's child processes (the "phantom process"
 limit). A full Steam session runs dozens of them. See
 [BUILDING.md](BUILDING.md#headset-setup) for the `adb` settings that lift
@@ -84,7 +99,9 @@ the limit. DroidDeck documents the same requirement.
 | `bridge` | `/run/steam2quest` |
 | `overlay` | `/opt/steam2quest` (session script, no-op, driver, optional Mesa/layer) |
 | `etc/resolv.conf` | `/etc/resolv.conf` |
-| `logs/session.log` | not visible; PRoot's stdout and stderr |
+| `logs` | `/var/log/steam2quest` (capture, stand-in display, crash and environment logs) |
+| `logs/session.log` | the same; PRoot's stdout and stderr |
+| `proc/stat`, … | `/proc/stat`, … (stand-ins for the files Android hides) |
 
 Installing unpacks into `runtime/rootfs.partial`, then swaps it in with a
 rename, so an interrupted install never leaves a half-written runtime. Hard

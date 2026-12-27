@@ -89,6 +89,17 @@ add_executable(s2q-drm-probe src/drm_probe.c)
 target_compile_options(s2q-drm-probe PRIVATE -Wall -Wextra)
 set_target_properties(s2q-drm-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)
 
+# What works in the guest (system calls, devices, files), which the session
+# checks at each start. Static: it runs whatever the guest's C library is.
+add_executable(s2q-env-check src/env_check.c)
+target_compile_options(s2q-env-check PRIVATE -Wall -Wextra)
+if(CMAKE_C_FLAGS MATCHES "sanitize")
+  target_link_libraries(s2q-env-check PRIVATE Threads::Threads)  # a sanitizer can't link statically
+else()
+  target_link_options(s2q-env-check PRIVATE -static -pthread)
+endif()
+set_target_properties(s2q-env-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${S2Q_LAYER_DIR}/bin)
+
 install(DIRECTORY ${S2Q_LAYER_DIR}/ DESTINATION layer USE_SOURCE_PERMISSIONS)
 
 option(S2Q_LAYER_TESTS "Build the layer test (needs the Vulkan loader; runs on lavapipe)" ON)
@@ -140,6 +151,10 @@ if(S2Q_LAYER_TESTS AND NOT CMAKE_CROSSCOMPILING)
       ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:s2q_drm>;S2Q_DRM_PROCESS=s2q-drm-probe;S2Q_BRIDGE_SOCKET=${CMAKE_BINARY_DIR}/no-bridge.sock"
       PASS_REGULAR_EXPRESSION "/dev/dri/card0: 226:0, msm 1\\.12\\.0; DSI-1 connected, 3360x1760 at 90\\.00 Hz; vblank every [0-9.]+ ms")
   endif()
+
+  # What works on this machine, as the session asks in the guest.
+  add_test(NAME env_check COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/env_check_test.sh $<TARGET_FILE:s2q-env-check>)
+  set_tests_properties(env_check PROPERTIES TIMEOUT 60)
 
   # The crash reporter, preloaded into a program that crashes as it is told.
   # A sanitizer's runtime handles the signals itself, so that build skips it.

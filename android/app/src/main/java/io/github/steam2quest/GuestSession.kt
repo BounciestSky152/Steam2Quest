@@ -3,8 +3,11 @@ package io.github.steam2quest
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.SystemClock
 import android.util.Log
+import io.github.steam2quest.core.ProcStandIns
 import io.github.steam2quest.core.ProotCommand
+import io.github.steam2quest.core.ProotOptions
 import io.github.steam2quest.core.RuntimeLayout
 import java.io.File
 import java.io.IOException
@@ -44,10 +47,14 @@ class GuestSession(private val context: Context) {
         // The headset's time zone, so Steam's clock matches it (the image's own
         // default is another zone).
         val env = ProotCommand.defaultGuestEnv() + ("TZ" to java.util.TimeZone.getDefault().id)
+        val options = ProotOptions.fromSessionConf(layout.sessionConf)
+        val standIns = if (options.procStandIns) procStandIns() else emptyList()
         val launch = ProotCommand.build(
-            layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"), guestEnv = env)
+            layout, listOf("/bin/bash", "${ProotCommand.GUEST_OVERLAY}/session/s2q-session"),
+            guestEnv = env, extraBinds = standIns, options = options)
         val log = layout.sessionLog.toFile()
         log.appendText("\n=== ${timestamp()} starting session (build ${BuildConfig.COMMIT}) ===\n")
+        log.appendText(prootNote(options, standIns.map { it.guest }))
         val pb = ProcessBuilder(launch.argv)
             .directory(layout.base.toFile())
             .redirectErrorStream(true)
@@ -85,6 +92,39 @@ class GuestSession(private val context: Context) {
         } catch (_: InterruptedException) {
             p.destroyForcibly()
         }
+    }
+
+    /** Stand-ins for the /proc files this app can't read, and so the guest can't either. */
+    private fun procStandIns() = try {
+        ProcStandIns.prepare(
+            layout.procStandIns,
+            ProcStandIns.Facts(
+                cpus = Runtime.getRuntime().availableProcessors(),
+                uptimeSeconds = SystemClock.elapsedRealtime() / 1000.0,
+                nowSeconds = System.currentTimeMillis() / 1000,
+                kernelRelease = System.getProperty("os.version") ?: "unknown",
+                memFreeKb = ProcStandIns.memFreeKb(),
+            ),
+        )
+    } catch (e: Exception) {
+        // The session starts without them.
+        Log.w(S2q.TAG, "no /proc stand-ins: $e")
+        emptyList()
+    }
+
+    /** What PRoot does for the guest, for the session log. */
+    private fun prootNote(options: ProotOptions, standIns: List<String>): String = buildString {
+        append("PRoot: System V IPC ")
+        append(if (options.sysvipc) "emulated" else "not emulated (S2Q_PROOT_SYSVIPC=0)")
+        append("; /proc stand-ins: ")
+        append(
+            when {
+                !options.procStandIns -> "off (S2Q_PROOT_PROC=0)"
+                standIns.isEmpty() -> "none needed"
+                else -> standIns.joinToString(" ") + " (Android keeps them from apps)"
+            },
+        )
+        append('\n')
     }
 
     private fun dnsServers(): List<String> {

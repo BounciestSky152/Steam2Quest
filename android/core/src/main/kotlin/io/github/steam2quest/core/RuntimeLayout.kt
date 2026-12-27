@@ -19,6 +19,7 @@ import java.nio.file.Path
  * | overlay                   | /opt/steam2quest           |
  * | etc/resolv.conf           | /etc/resolv.conf           |
  * | logs                      | /var/log/steam2quest       |
+ * | proc/stat, …              | /proc/stat, … (stand-ins for the ones Android hides) |
  */
 class RuntimeLayout(val base: Path, val nativeLibDir: Path, val cacheDir: Path) {
     val runtimeDir: Path = base.resolve("runtime")
@@ -36,6 +37,10 @@ class RuntimeLayout(val base: Path, val nativeLibDir: Path, val cacheDir: Path) 
     val resolvConf: Path = etc.resolve("resolv.conf")
     val logs: Path = base.resolve("logs")
     val sessionLog: Path = logs.resolve("session.log")
+    /** The session's overrides, which the guest's session script sources. */
+    val sessionConf: Path = home.resolve(".config/steam2quest/session.conf")
+    /** Stand-ins for the /proc files Android keeps from apps (see [ProcStandIns]). */
+    val procStandIns: Path = base.resolve("proc")
     val prootTmp: Path = cacheDir.resolve("proot")
 
     val proot: Path = nativeLibDir.resolve("libproot.so")

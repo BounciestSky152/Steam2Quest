@@ -280,6 +280,13 @@ With the test picture, the steps are Bridge, Test picture and Frames. The
 first red step is where to look in the log. The session also writes them to
 `logs/progress.txt`, and the report includes it.
 
+Each session starts with two lines about the guest's surroundings:
+
+| Line | What it means |
+|---|---|
+| `PRoot: System V IPC emulated; /proc stand-ins: /proc/stat /proc/vmstat … (Android keeps them from apps)` | Android's kernel has no System V IPC, which X servers and their clients use for shared memory (MIT-SHM), so PRoot emulates it. Desktop programs read `/proc/stat` and a few other files that Android keeps from apps, so the app writes stand-ins for the ones it can't read (CPU count, boot time, kernel version) and PRoot shows them in their place. |
+| `guest environment: N of M work; not: io_uring (ENOSYS), sched-fifo (EPERM), … (env-check.txt has each)` | `s2q-env-check` tried the system calls, devices and files that SteamVR, Steam and its browser use. The ones listed don't work in the guest: Android's seccomp filter refuses some (`ENOSYS`), SELinux others (`EACCES`), and an app may not take realtime priority (`EPERM`). Programs get by without most of them; one in a crash's or an error's neighbourhood is a lead. `logs/env-check.txt`, in the report too, has one line per check. |
+
 After SteamVR starts, the session reads `/proc` to say what SteamVR's
 processes actually loaded:
 
@@ -366,7 +373,13 @@ S2Q_COMPOSITOR_WAIT=90           # seconds to wait for vrcompositor before sayin
 S2Q_PROBE_DELAY=20               # at most this many seconds before reading what vrcompositor loaded
 S2Q_TEST_PICTURE=1               # a test picture on the headset in place of SteamVR and Steam (see below)
 S2Q_TEST_PICTURE_SECONDS=60      # show it this long (default: until the session stops)
+S2Q_ENV_CHECK=0                  # don't check what works in the guest at the start
+S2Q_PROOT_SYSVIPC=0              # PRoot doesn't emulate System V IPC (see Reading the session log)
+S2Q_PROOT_PROC=0                 # no stand-ins for the /proc files Android hides
 ```
+
+The app reads the two `S2Q_PROOT_` lines itself before it starts PRoot, so
+they take plain values only (`NAME=value`).
 
 To add an override from your computer (this one starts vrserver directly):
 

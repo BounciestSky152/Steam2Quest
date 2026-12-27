@@ -15,6 +15,7 @@
 #   S2Q_DRM=0                   (no stand-in display for vrcompositor)
 #   S2Q_DRM_PRELOAD=global      (preload it through /etc/ld.so.preload too)
 #   S2Q_TEST_PICTURE=1          (a test picture on the headset instead of SteamVR and Steam)
+#   S2Q_ENV_CHECK=0             (don't check what works in the guest at the start)
 #   S2Q_CAPTURE_DUMP=1          (vrcompositor's frame as a picture in logs/frames, every 10 s)
 #   S2Q_CRASH=0                 (no crash reporter in SteamVR's processes)
 #
@@ -65,6 +66,19 @@ if [ -f "$CONF" ]; then
     log "loading $CONF"
     # shellcheck disable=SC1090
     . "$CONF"
+fi
+
+# What works in the guest: system calls, devices and files that Android or
+# PRoot may refuse. All of it in env-check.txt; what doesn't work, here.
+if [ "${S2Q_ENV_CHECK:-1}" != 0 ] && [ -x "$S2Q/layer/bin/s2q-env-check" ]; then
+    env_out=/var/log/steam2quest/env-check.txt
+    "$S2Q/layer/bin/s2q-env-check" > "$env_out" 2>&1
+    env_rc=$?
+    env_summary=$(tail -n1 "$env_out" 2>/dev/null)
+    case $env_rc:$env_summary in
+        "0:summary: "*) log "guest environment: ${env_summary#summary: } (env-check.txt has each)" ;;
+        *) log "guest environment: s2q-env-check did not run (status $env_rc): $(head -c 160 "$env_out" | tr '\n' ' ')" ;;
+    esac
 fi
 # The capture layer and the stand-in display read theirs (S2Q_CAPTURE_*,
 # S2Q_DRM_*) in SteamVR's processes, so every setting goes into the
